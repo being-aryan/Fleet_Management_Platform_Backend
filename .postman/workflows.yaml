@@ -1,4 +1,0 @@
-workflows:
-  syncSpecToCollection:
-    - spec: ../postman/specs/openapi.json
-      collection: ../postman/collections/Vehicle Rental Platform API
