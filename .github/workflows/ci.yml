@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-postgres-password
+          POSTGRES_DB: vehicle_rental
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d vehicle_rental"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7.4.2-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping | grep -q PONG"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ENVIRONMENT: local
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://postgres:ci-postgres-password@localhost:5432/vehicle_rental
+      TEST_DATABASE_URL: postgresql+asyncpg://postgres:ci-postgres-password@localhost:5432/vehicle_rental_test
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET_KEY: ci-only-jwt-signing-key-with-at-least-thirty-two-characters
+      OTP_HMAC_SECRET: ci-only-otp-hmac-secret-with-at-least-thirty-two-characters
+      CORS_ORIGINS: http://localhost:3000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: poetry
+      - name: Install Poetry
+        run: pipx install poetry==2.1.3
+      - name: Install dependencies
+        run: poetry install --no-interaction
+      - name: Create isolated integration database
+        run: PGPASSWORD=ci-postgres-password createdb --host localhost --username postgres vehicle_rental_test
+      - name: Validate formatting and lint
+        run: |
+          poetry run ruff check .
+          poetry run ruff format --check .
+      - name: Type check
+        run: poetry run mypy app
+      - name: Apply migrations
+        run: poetry run alembic upgrade head
+      - name: Seed RBAC and payment methods
+        run: |
+          poetry run python -m scripts.seed_rbac
+          poetry run python -m scripts.seed_payment_methods
+      - name: Run unit, API, end-to-end, and PostgreSQL integration tests
+        run: poetry run pytest -q
+      - name: Validate Docker Compose configuration
+        run: cp .env.example .env && docker compose config --quiet
+      - name: Build production API image
+        run: docker build --tag vehicle-rental-platform:ci .
