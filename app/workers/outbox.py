@@ -72,7 +72,13 @@ async def publish_pending_events(*, batch_size: int = 100) -> int:
                     user_recipients = set(
                         (
                             await session.scalars(
-                                select(User.id).where(User.id.in_(raw_recipients))
+                                select(User.id).where(
+                                    User.id.in_(raw_recipients),
+                                    User.deleted_at.is_(None),
+                                    User.is_active.is_(True),
+                                    User.is_blocked.is_(False),
+                                    User.is_email_verified.is_(True),
+                                )
                             )
                         ).all()
                     )
@@ -113,6 +119,12 @@ async def publish_pending_events(*, batch_size: int = 100) -> int:
                     )
                     if existing is not None:
                         continue
+                    reference_uuid: UUID | None = None
+                    if payload.get("reference_id"):
+                        try:
+                            reference_uuid = UUID(str(payload["reference_id"]))
+                        except ValueError:
+                            reference_uuid = None
                     notification = Notification(
                         user_id=user_id,
                         source_event_id=event.id,
@@ -121,9 +133,7 @@ async def publish_pending_events(*, batch_size: int = 100) -> int:
                         notification_type=str(payload.get("notification_type", event.event_type))[
                             :80
                         ],
-                        reference_id=UUID(str(payload["reference_id"]))
-                        if payload.get("reference_id")
-                        else None,
+                        reference_id=reference_uuid,
                     )
                     session.add(notification)
                     await session.flush()
@@ -144,11 +154,14 @@ async def publish_pending_events(*, batch_size: int = 100) -> int:
                     event.last_error = None
                 event.claimed_at = None
             await session.flush()
-    await publish_websocket_deliveries(notification_ids=notification_ids)
+    if notification_ids:
+        await publish_websocket_deliveries(notification_ids=notification_ids)
     return len(notification_ids)
 
 
 async def publish_websocket_deliveries(*, notification_ids: list[UUID] | None = None) -> int:
+    if notification_ids is not None and not notification_ids:
+        return 0
     sent_count = 0
     now = datetime.now(UTC)
     async with SessionFactory() as session:

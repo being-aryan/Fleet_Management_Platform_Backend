@@ -129,9 +129,15 @@ async def list_my_bookings(
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> BookingListResponse:
-    require_any_permission(principal, "bookings:read_own", "bookings:manage")
+    require_any_permission(
+        principal, "bookings:read_own", "bookings:read_assigned", "bookings:manage"
+    )
+    can_read_own = bool(
+        principal.permissions.intersection({"bookings:read_own", "bookings:manage", "*:*"})
+    )
     bookings, total = await BookingManager(session).list_bookings(
-        customer_id=principal.user_id,
+        customer_id=principal.user_id if can_read_own else None,
+        assigned_driver_user_id=None if can_read_own else principal.user_id,
         offset=(page - 1) * page_size,
         limit=page_size,
         search=search,
@@ -170,13 +176,17 @@ async def get_booking(
     session: DatabaseSession,
     principal: CurrentPrincipal,
 ) -> BookingResponse:
-    require_any_permission(principal, "bookings:read_own", "bookings:read", "bookings:manage")
+    require_any_permission(
+        principal, "bookings:read_own", "bookings:read_assigned", "bookings:read", "bookings:manage"
+    )
     can_read_all = bool(
         principal.permissions.intersection({"bookings:read", "bookings:manage", "*:*"})
     )
+    only_assigned = not can_read_all and "bookings:read_own" not in principal.permissions
     booking = await BookingManager(session).get_booking(
         booking_id=booking_id,
-        customer_id=None if can_read_all else principal.user_id,
+        customer_id=None if (can_read_all or only_assigned) else principal.user_id,
+        assigned_driver_user_id=principal.user_id if only_assigned else None,
     )
     return BookingResponse.model_validate(booking)
 
@@ -187,13 +197,17 @@ async def get_booking_history(
     session: DatabaseSession,
     principal: CurrentPrincipal,
 ) -> list[BookingStatusHistoryResponse]:
-    require_any_permission(principal, "bookings:read_own", "bookings:read", "bookings:manage")
+    require_any_permission(
+        principal, "bookings:read_own", "bookings:read_assigned", "bookings:read", "bookings:manage"
+    )
     can_read_all = bool(
         principal.permissions.intersection({"bookings:read", "bookings:manage", "*:*"})
     )
+    only_assigned = not can_read_all and "bookings:read_own" not in principal.permissions
     history = await BookingManager(session).get_history(
         booking_id=booking_id,
-        customer_id=None if can_read_all else principal.user_id,
+        customer_id=None if (can_read_all or only_assigned) else principal.user_id,
+        assigned_driver_user_id=principal.user_id if only_assigned else None,
     )
     return [BookingStatusHistoryResponse.model_validate(item) for item in history]
 

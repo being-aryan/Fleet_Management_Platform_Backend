@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import exists, or_, select
 
 from app.database.session import SessionFactory
 from app.managers.booking_manager import BookingManager
@@ -29,6 +29,18 @@ async def queue_booking_reminders() -> int:
     now = datetime.now(UTC)
     reminder_count = 0
     async with SessionFactory() as session, session.begin():
+        pickup_reminded = exists(
+            select(OutboxEvent.id).where(
+                OutboxEvent.aggregate_id == Booking.id,
+                OutboxEvent.event_type == "booking.pickup_reminder",
+            )
+        )
+        return_reminded = exists(
+            select(OutboxEvent.id).where(
+                OutboxEvent.aggregate_id == Booking.id,
+                OutboxEvent.event_type == "booking.return_reminder",
+            )
+        )
         bookings = list(
             (
                 await session.scalars(
@@ -41,10 +53,12 @@ async def queue_booking_reminders() -> int:
                                 )
                             )
                             & (Booking.start_datetime > now)
-                            & (Booking.start_datetime <= now + timedelta(hours=24)),
+                            & (Booking.start_datetime <= now + timedelta(hours=24))
+                            & ~pickup_reminded,
                             (Booking.booking_status == BookingStatus.ACTIVE)
                             & (Booking.end_datetime > now)
-                            & (Booking.end_datetime <= now + timedelta(hours=24)),
+                            & (Booking.end_datetime <= now + timedelta(hours=24))
+                            & ~return_reminded,
                         )
                     )
                     .order_by(Booking.start_datetime, Booking.id)

@@ -81,6 +81,7 @@ def make_session(
     session.get = AsyncMock(return_value=get_result)
     session.scalar = AsyncMock(side_effect=scalar_results or [])
     session.scalars = AsyncMock(side_effect=[ResultRows(rows) for rows in row_results or []])
+    session.execute = AsyncMock()
     session.add = Mock()
     session.delete = AsyncMock()
     session.flush = AsyncMock()

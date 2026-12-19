@@ -80,6 +80,8 @@ async def update_user_status(
     manager = AuthManager(session, cast(AuthRateLimitRedis, redis_client))
     user = await manager.set_user_blocked(
         actor_id=principal.user_id,
+        actor_permissions=principal.permissions,
+        actor_roles=principal.roles,
         target_id=user_id,
         is_blocked=data.is_blocked,
     )

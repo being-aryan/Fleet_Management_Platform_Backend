@@ -41,6 +41,13 @@ class RegisterRequest(BaseModel):
             raise ValueError("Enter a valid email address")
         return normalized
 
+    @field_validator("phone")
+    @classmethod
+    def normalize_phone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
 
 class LoginRequest(BaseModel):
     email: str = Field(min_length=3, max_length=320)

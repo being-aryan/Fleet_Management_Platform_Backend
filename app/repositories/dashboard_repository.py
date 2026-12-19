@@ -18,6 +18,13 @@ from app.models.identity_model import Role, User, UserRole
 from app.models.maintenance_model import MaintenanceRecord, MaintenanceStatus
 
 
+def end_of_day_exclusive(day: date) -> datetime:
+    """Return an exclusive UTC upper bound covering ``day``, clamping ``date.max``."""
+    if day >= date.max:
+        return datetime.combine(date.max, time.max, tzinfo=UTC)
+    return datetime.combine(day + timedelta(days=1), time.min, tzinfo=UTC)
+
+
 class DashboardRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
@@ -70,7 +77,10 @@ class DashboardRepository:
                     .filter(
                         Booking.payment_status.in_(
                             [PaymentStatus.UNPAID, PaymentStatus.PARTIALLY_PAID]
-                        )
+                        ),
+                        Booking.booking_status.notin_(
+                            [BookingStatus.CANCELLED, BookingStatus.EXPIRED]
+                        ),
                     )
                     .label("pending_payments"),
                     func.count(distinct(Booking.customer_id))
@@ -111,7 +121,14 @@ class DashboardRepository:
         )
         return [{"status": status.value, "count": count} for status, count in rows]
 
-    async def booking_trend(self, *, start_date: date, end_date: date) -> list[dict[str, Any]]:
+    async def booking_trend(
+        self,
+        *,
+        start_date: date,
+        end_date: date,
+        end_datetime: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        upper_bound = end_datetime or datetime.combine(end_date, time.min, tzinfo=UTC)
         rows = await self.session.execute(
             select(
                 cast(func.timezone("UTC", Booking.created_at), SADate).label("day"),
@@ -119,7 +136,7 @@ class DashboardRepository:
             )
             .where(
                 Booking.created_at >= datetime.combine(start_date, time.min, tzinfo=UTC),
-                Booking.created_at < datetime.combine(end_date, time.min, tzinfo=UTC),
+                Booking.created_at < upper_bound,
             )
             .group_by("day")
             .order_by("day")
@@ -171,10 +188,7 @@ class DashboardRepository:
                 Booking.created_at >= datetime.combine(start_date, time.min, tzinfo=UTC)
             )
         if end_date is not None:
-            conditions.append(
-                Booking.created_at
-                < datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=UTC)
-            )
+            conditions.append(Booking.created_at < end_of_day_exclusive(end_date))
         aggregate = (
             select(
                 Vehicle.id.label("vehicle_id"),
@@ -186,7 +200,9 @@ class DashboardRepository:
                     func.sum(
                         case(
                             (
-                                Booking.payment_status == PaymentStatus.PAID,
+                                Booking.payment_status.in_(
+                                    [PaymentStatus.PAID, PaymentStatus.PARTIALLY_REFUNDED]
+                                ),
                                 Booking.total_amount - Booking.security_deposit_amount,
                             ),
                             else_=Decimal("0.00"),
@@ -223,9 +239,9 @@ class DashboardRepository:
         self, *, start_date: date, end_date: date
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Decimal]:
         start_at = datetime.combine(start_date, time.min, tzinfo=UTC)
-        end_at = datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=UTC)
+        end_at = end_of_day_exclusive(end_date)
         booking_conditions: list[ColumnElement[bool]] = [
-            Booking.payment_status == PaymentStatus.PAID,
+            Booking.payment_status.in_([PaymentStatus.PAID, PaymentStatus.PARTIALLY_REFUNDED]),
             Booking.booking_status.notin_([BookingStatus.CANCELLED, BookingStatus.EXPIRED]),
             Booking.created_at >= start_at,
             Booking.created_at < end_at,
@@ -276,10 +292,7 @@ class DashboardRepository:
                 Booking.created_at >= datetime.combine(start_date, time.min, tzinfo=UTC)
             )
         if end_date is not None:
-            booking_conditions.append(
-                Booking.created_at
-                < datetime.combine(end_date + timedelta(days=1), time.min, tzinfo=UTC)
-            )
+            booking_conditions.append(Booking.created_at < end_of_day_exclusive(end_date))
         vehicle_counts = (
             select(Branch.city, func.count(Vehicle.id).label("vehicle_count"))
             .join(Vehicle, Vehicle.branch_id == Branch.id)
@@ -372,7 +385,7 @@ class DashboardRepository:
         for branch_id, branch_name, category_id, category_name, count, hours, available in rows:
             booked = Decimal(str(hours or 0))
             available_hours_value = max(Decimal("0"), Decimal(str(available or 0)))
-            total_capacity = booked + available_hours_value
+            total_capacity = Decimal(str(count or 0)) * duration_hours
             utilization_percent = (
                 booked * Decimal("100") / total_capacity if total_capacity else Decimal("0.00")
             )

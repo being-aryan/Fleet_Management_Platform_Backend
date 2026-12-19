@@ -47,8 +47,9 @@ class GmailApiEmailProvider:
         ):
             raise ExternalServiceException("Gmail OAuth credentials are not configured")
         template_library = self._get_template_library()
+        template_dir = Path(__file__).resolve().parents[2] / "templates" / "emails"
         template_environment = template_library.Environment(
-            loader=template_library.FileSystemLoader(Path("app/templates/emails")),
+            loader=template_library.FileSystemLoader(template_dir),
             autoescape=template_library.select_autoescape(["html"]),
         )
         template = template_environment.get_template("email_verification.html")

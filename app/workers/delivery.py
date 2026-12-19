@@ -38,7 +38,12 @@ async def send_email_delivery(delivery_id: UUID) -> bool:
                 delivery.last_error = "Notification was not found"
                 return False
             recipient = await session.scalar(
-                select(User.email).where(User.id == notification.user_id)
+                select(User.email).where(
+                    User.id == notification.user_id,
+                    User.deleted_at.is_(None),
+                    User.is_active.is_(True),
+                    User.is_blocked.is_(False),
+                )
             )
             if recipient is None:
                 delivery.delivery_status = "FAILED"

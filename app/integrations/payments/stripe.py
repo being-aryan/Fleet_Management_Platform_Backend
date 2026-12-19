@@ -189,6 +189,36 @@ class StripePaymentGateway:
             ),
         )
 
+    async def _create_price(
+        self,
+        *,
+        product_id: str,
+        amount: Decimal,
+        currency: str,
+        interval: str,
+        interval_count: int,
+        metadata: dict[str, str],
+    ) -> str:
+        price = await self._request(
+            "POST",
+            "/prices",
+            operation="price creation",
+            data={
+                "product": product_id,
+                "currency": currency.casefold(),
+                "unit_amount": amount_to_minor_units(amount),
+                "recurring": {
+                    "interval": interval.casefold(),
+                    "interval_count": interval_count,
+                },
+                "metadata": metadata,
+            },
+        )
+        price_id = price.get("id")
+        if not price_id:
+            raise ExternalServiceException("Stripe did not return a price id")
+        return str(price_id)
+
     async def create_subscription_product_and_price(
         self,
         *,
@@ -213,25 +243,43 @@ class StripePaymentGateway:
         product_id = product.get("id")
         if not product_id:
             raise ExternalServiceException("Stripe did not return a product id")
-        price = await self._request(
-            "POST",
-            "/prices",
-            operation="price creation",
-            data={
-                "product": str(product_id),
-                "currency": currency.casefold(),
-                "unit_amount": amount_to_minor_units(amount),
-                "recurring": {
-                    "interval": interval.casefold(),
-                    "interval_count": interval_count,
-                },
-                "metadata": metadata,
-            },
+        price_id = await self._create_price(
+            product_id=str(product_id),
+            amount=amount,
+            currency=currency,
+            interval=interval,
+            interval_count=interval_count,
+            metadata=metadata,
         )
-        price_id = price.get("id")
-        if not price_id:
-            raise ExternalServiceException("Stripe did not return a price id")
-        return StripeProductPriceResult(product_id=str(product_id), price_id=str(price_id))
+        return StripeProductPriceResult(product_id=str(product_id), price_id=price_id)
+
+    async def create_subscription_price(
+        self,
+        *,
+        product_id: str,
+        amount: Decimal,
+        currency: str,
+        interval: str,
+        interval_count: int,
+        metadata: dict[str, str],
+        deactivate_price_id: str | None = None,
+    ) -> str:
+        new_price_id = await self._create_price(
+            product_id=product_id,
+            amount=amount,
+            currency=currency,
+            interval=interval,
+            interval_count=interval_count,
+            metadata=metadata,
+        )
+        if deactivate_price_id and deactivate_price_id != new_price_id:
+            await self._request(
+                "POST",
+                f"/prices/{deactivate_price_id}",
+                operation="price deactivation",
+                data={"active": False},
+            )
+        return new_price_id
 
     async def create_subscription_checkout_session(
         self,

@@ -112,6 +112,7 @@ class CustomerSubscription(Base):
     __tablename__ = "customer_subscriptions"
     __table_args__ = (
         Index("ix_customer_subscriptions_user_created", "user_id", "created_at"),
+        Index("ix_customer_subscriptions_plan_status", "plan_id", "status"),
         Index(
             "uq_customer_subscriptions_user_live",
             "user_id",
@@ -148,6 +149,15 @@ class CustomerSubscription(Base):
     stripe_customer_id: Mapped[str | None] = mapped_column(String(120))
     stripe_subscription_id: Mapped[str | None] = mapped_column(String(120))
     stripe_latest_checkout_session_id: Mapped[str | None] = mapped_column(String(120))
+    locked_price_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    locked_stripe_price_id: Mapped[str | None] = mapped_column(String(120))
+    is_grandfathered: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    pending_price_amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    pending_stripe_price_id: Mapped[str | None] = mapped_column(String(120))
+    price_change_effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    price_change_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     current_period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     current_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     cancel_at_period_end: Mapped[bool] = mapped_column(
@@ -191,6 +201,7 @@ class PaymentTransaction(Base):
             unique=True,
             postgresql_where=text("idempotency_key IS NOT NULL"),
         ),
+        Index("ix_payment_transactions_anomaly", "is_anomaly", "created_at"),
     )
 
     id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True, default=uuid4)

@@ -71,6 +71,10 @@ jobs:
           poetry run ruff format --check .
       - name: Type check
         run: poetry run mypy app
+      - name: Dependency security audit
+        run: |
+          poetry run python -m pip install --no-cache-dir pip-audit
+          poetry run pip-audit
       - name: Apply migrations
         run: poetry run alembic upgrade head
       - name: Seed RBAC and payment methods

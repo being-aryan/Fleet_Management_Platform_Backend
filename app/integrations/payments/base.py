@@ -74,6 +74,18 @@ class PaymentGateway(Protocol):
         metadata: dict[str, str],
     ) -> StripeProductPriceResult: ...
 
+    async def create_subscription_price(
+        self,
+        *,
+        product_id: str,
+        amount: Decimal,
+        currency: str,
+        interval: str,
+        interval_count: int,
+        metadata: dict[str, str],
+        deactivate_price_id: str | None = None,
+    ) -> str: ...
+
     async def create_subscription_checkout_session(
         self,
         *,

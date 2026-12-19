@@ -150,6 +150,10 @@ async def ensure_stripe_customer(
     return stripe_customer_id
 
 
+class _DuplicateWebhookEvent(Exception):
+    """Sentinel raised inside a transaction when a Stripe event ID was already recorded."""
+
+
 class PaymentManager:
     def __init__(self, session: AsyncSession, gateway: PaymentGateway | None = None) -> None:
         self.session = session
@@ -246,9 +250,32 @@ class PaymentManager:
                     checkout_url=existing.checkout_url,
                 )
 
-            booking = await self.session.scalar(select(Booking).where(Booking.id == booking_id))
+            booking = await self.session.scalar(
+                select(Booking).where(Booking.id == booking_id).with_for_update()
+            )
             if booking is None or (customer_id is not None and booking.customer_id != customer_id):
                 raise ResourceNotFoundException("Booking was not found")
+            if booking.customer_id != actor_id:
+                existing_for_owner = await self.repository.get_transaction_by_idempotency(
+                    user_id=booking.customer_id, idempotency_key=cleaned_key
+                )
+                if existing_for_owner is not None:
+                    if existing_for_owner.booking_id != booking_id:
+                        raise ConflictException(
+                            "This Idempotency-Key was already used for another payment"
+                        )
+                    if (
+                        not existing_for_owner.stripe_checkout_session_id
+                        or not existing_for_owner.checkout_url
+                    ):
+                        raise ConflictException("Existing payment session is incomplete")
+                    return self._build_checkout_response(
+                        tx=existing_for_owner,
+                        booking_id=booking_id,
+                        booking_reference=booking.booking_reference,
+                        stripe_checkout_session_id=existing_for_owner.stripe_checkout_session_id,
+                        checkout_url=existing_for_owner.checkout_url,
+                    )
             if booking.booking_status in {BookingStatus.CANCELLED, BookingStatus.EXPIRED}:
                 raise ConflictException("This booking can no longer accept payments")
             if booking.booking_status == BookingStatus.COMPLETED and not allow_completed_balance:
@@ -268,8 +295,6 @@ class PaymentManager:
                 booking.id, lock=True
             )
             for pending_tx in open_pending:
-                pending_tx.status = PaymentTransactionStatus.EXPIRED
-                pending_tx.failure_reason = "Superseded by a newer checkout attempt"
                 if pending_tx.stripe_checkout_session_id:
                     stale_stripe_sessions.append(pending_tx.stripe_checkout_session_id)
 
@@ -289,9 +314,6 @@ class PaymentManager:
             booking_payment_status = booking.payment_status
             expires_at = booking.expires_at
             currency = booking.currency
-
-        if stale_stripe_sessions:
-            await self._expire_pending_sessions(stale_stripe_sessions)
 
         stripe_customer_id = await ensure_stripe_customer(
             self.session, self.gateway, user_id=booking_owner_id
@@ -342,10 +364,18 @@ class PaymentManager:
         )
         try:
             async with self.session.begin():
+                for pending_tx in await self.repository.list_open_pending_for_booking(
+                    booking_id, lock=True
+                ):
+                    pending_tx.status = PaymentTransactionStatus.EXPIRED
+                    pending_tx.failure_reason = "Superseded by a newer checkout attempt"
                 self.session.add(tx)
                 await self.session.flush()
         except IntegrityError as error:
             raise ConflictException("Payment checkout session already exists") from error
+
+        if stale_stripe_sessions:
+            await self._expire_pending_sessions(stale_stripe_sessions)
 
         return self._build_checkout_response(
             tx=tx,
@@ -629,9 +659,14 @@ class PaymentManager:
             booking = await self.session.scalar(select(Booking).where(*conditions))
             if booking is None:
                 raise ResourceNotFoundException("Booking was not found")
-            if booking.booking_status not in {BookingStatus.PENDING, BookingStatus.CONFIRMED}:
+            if booking.booking_status not in {
+                BookingStatus.PENDING,
+                BookingStatus.CONFIRMED,
+                BookingStatus.READY_FOR_PICKUP,
+            }:
                 raise ConflictException(
-                    "Only pending or confirmed bookings before pickup can be previewed for refund"
+                    "Only pending, confirmed, or ready-for-pickup bookings "
+                    "before pickup can be previewed for refund"
                 )
             net_settled = await self.repository.get_net_settled_for_booking(booking.id)
             breakdown = calculate_cancellation_refund(
@@ -672,7 +707,9 @@ class PaymentManager:
             conditions = [Booking.id == booking_id]
             if customer_id is not None:
                 conditions.append(Booking.customer_id == customer_id)
-            booking = await self.session.scalar(select(Booking).where(*conditions))
+            booking = await self.session.scalar(
+                select(Booking).where(*conditions).with_for_update()
+            )
             if booking is None:
                 raise ResourceNotFoundException("Booking was not found")
             status = booking.booking_status
@@ -681,7 +718,7 @@ class PaymentManager:
                 refund_targets: list[tuple[UUID, str, Decimal]] = []
                 has_offline_refundable = False
                 refundable_target = Decimal("0.00")
-            elif status == BookingStatus.CONFIRMED:
+            elif status in {BookingStatus.CONFIRMED, BookingStatus.READY_FOR_PICKUP}:
                 is_pending = False
                 txs = await self.repository.list_refundable_for_booking(booking.id)
                 total_settled = sum(
@@ -966,18 +1003,27 @@ class PaymentManager:
                 Decimal("0.00"), money(total_retained_from_deposit - damage_deducted)
             )
 
-            refund_target: tuple[UUID, str | None, str] | None = None
+            refund_targets: list[tuple[UUID, str | None, str, Decimal]] = []
             if refundable_deposit > Decimal("0.00"):
                 txs = await self.repository.list_refundable_for_booking(booking.id)
+                needed = refundable_deposit
                 for candidate in txs:
-                    if (candidate.amount - candidate.refunded_amount) >= refundable_deposit:
-                        refund_target = (
+                    if needed <= Decimal("0.00"):
+                        break
+                    available = money(candidate.amount - candidate.refunded_amount)
+                    if available <= Decimal("0.00"):
+                        continue
+                    alloc = min(available, needed)
+                    refund_targets.append(
+                        (
                             candidate.id,
                             candidate.stripe_payment_intent_id,
                             candidate.provider,
+                            alloc,
                         )
-                        break
-                if refund_target is None:
+                    )
+                    needed = money(needed - alloc)
+                if needed > Decimal("0.00"):
                     raise ConflictException(
                         "Settled booking transactions cannot cover the deposit refund"
                     )
@@ -985,19 +1031,27 @@ class PaymentManager:
             booking_user_id = booking.customer_id
             currency = booking.currency
 
-        stripe_refund_id: str | None = None
-        if refund_target is not None and refund_target[1]:
-            refund_res = await self.gateway.create_refund(
-                payment_intent_id=refund_target[1],
-                amount=refundable_deposit,
-                reason="requested_by_customer",
-                metadata={
-                    "booking_id": str(booking_id),
-                    "settlement": "security_deposit",
-                },
-                idempotency_key=f"deposit-settle-{booking_id}",
-            )
-            stripe_refund_id = refund_res.refund_id
+        refund_updates: list[tuple[UUID, str | None, Decimal]] = []
+        multi_target = len(refund_targets) > 1
+        for target_tx_id, target_pi_id, _provider, alloc in refund_targets:
+            refund_id_str: str | None = None
+            if target_pi_id:
+                refund_res = await self.gateway.create_refund(
+                    payment_intent_id=target_pi_id,
+                    amount=alloc,
+                    reason="requested_by_customer",
+                    metadata={
+                        "booking_id": str(booking_id),
+                        "settlement": "security_deposit",
+                    },
+                    idempotency_key=(
+                        f"deposit-settle-{booking_id}-{target_tx_id}"
+                        if multi_target
+                        else f"deposit-settle-{booking_id}"
+                    ),
+                )
+                refund_id_str = refund_res.refund_id
+            refund_updates.append((target_tx_id, refund_id_str, alloc))
 
         now = datetime.now(UTC)
         set_audit_actor(self.session, actor_id)
@@ -1012,12 +1066,12 @@ class PaymentManager:
                     "Security deposit has already been settled for this booking"
                 )
 
-            if refund_target is not None:
-                tx = await self.repository.get_transaction_by_id(refund_target[0], lock=True)
+            for target_tx_id, target_refund_id, refunded_amt in refund_updates:
+                tx = await self.repository.get_transaction_by_id(target_tx_id, lock=True)
                 if tx is not None:
-                    tx.refunded_amount = min(tx.amount, tx.refunded_amount + refundable_deposit)
-                    if stripe_refund_id:
-                        tx.stripe_refund_id = stripe_refund_id
+                    tx.refunded_amount = min(tx.amount, tx.refunded_amount + refunded_amt)
+                    if target_refund_id:
+                        tx.stripe_refund_id = target_refund_id
                     if data.receipt_reference:
                         tx.receipt_reference = data.receipt_reference
                     tx.status = (
@@ -1065,8 +1119,8 @@ class PaymentManager:
                 deposit_refunded_amount=refundable_deposit,
                 remaining_balance_due=remaining_balance_due,
                 payment_status=booking.payment_status,
-                refund_transaction_id=refund_target[0] if refund_target else None,
-                refund_provider=refund_target[2] if refund_target else None,
+                refund_transaction_id=refund_targets[0][0] if refund_targets else None,
+                refund_provider=refund_targets[0][2] if refund_targets else None,
                 settled_at=now,
             )
 
@@ -1085,22 +1139,36 @@ class PaymentManager:
         elif pi_id:
             pi_obj = await self.gateway.retrieve_payment_intent(payment_intent_id=pi_id)
             pi_status = str(pi_obj.get("status") or "").casefold()
+            late_race: tuple[UUID, str | None, Decimal] | None = None
             async with self.session.begin():
                 tx = await self.repository.get_transaction_by_id(transaction_id, lock=True)
                 if tx is None:
                     raise ResourceNotFoundException("Payment transaction was not found")
-                if pi_status == "succeeded" and tx.status == PaymentTransactionStatus.PENDING:
+                if pi_status == "succeeded" and tx.status in {
+                    PaymentTransactionStatus.PENDING,
+                    PaymentTransactionStatus.EXPIRED,
+                }:
                     tx.status = PaymentTransactionStatus.SUCCEEDED
                     if tx.booking_id is not None:
                         booking = await self.session.scalar(
                             select(Booking).where(Booking.id == tx.booking_id).with_for_update()
                         )
                         if booking is not None:
-                            await self._apply_booking_settled_state(
-                                booking=booking,
-                                actor_id=actor_id,
-                                confirmation_reason="Stripe payment synchronized",
-                            )
+                            if booking.booking_status in {
+                                BookingStatus.EXPIRED,
+                                BookingStatus.CANCELLED,
+                            }:
+                                late_race = self._flag_late_payment_race(
+                                    tx=tx,
+                                    booking=booking,
+                                    payment_intent_id=pi_id,
+                                )
+                            else:
+                                await self._apply_booking_settled_state(
+                                    booking=booking,
+                                    actor_id=actor_id,
+                                    confirmation_reason="Stripe payment synchronized",
+                                )
                 elif (
                     pi_status in {"requires_payment_method", "canceled"}
                     and tx.status == PaymentTransactionStatus.PENDING
@@ -1109,6 +1177,8 @@ class PaymentManager:
                     tx.status = PaymentTransactionStatus.FAILED
                     if last_err:
                         tx.failure_reason = str(last_err)[:500]
+            if late_race is not None:
+                await self._handle_late_webhook_race(*late_race)
         else:
             raise ConflictException("Transaction has no Stripe session or PaymentIntent ID to sync")
 
@@ -1184,19 +1254,22 @@ class PaymentManager:
 
         try:
             async with self.session.begin():
-                self.session.add(
-                    StripeWebhookEvent(
-                        stripe_event_id=event.event_id,
-                        event_type=event.event_type,
-                        payload_hash=payload_hash,
-                        status="PROCESSED",
+                try:
+                    self.session.add(
+                        StripeWebhookEvent(
+                            stripe_event_id=event.event_id,
+                            event_type=event.event_type,
+                            payload_hash=payload_hash,
+                            status="PROCESSED",
+                        )
                     )
-                )
-                await self.session.flush()
+                    await self.session.flush()
+                except IntegrityError as error:
+                    raise _DuplicateWebhookEvent() from error
                 outcome, late_race = await self._dispatch_webhook_event(
                     event.event_type, event.data_object
                 )
-        except IntegrityError:
+        except _DuplicateWebhookEvent:
             return StripeWebhookAck(
                 received=True,
                 event_id=event.event_id,
@@ -1269,7 +1342,10 @@ class PaymentManager:
                 booking = await self.session.scalar(
                     select(Booking).where(Booking.id == tx.booking_id).with_for_update()
                 )
-                if booking is not None:
+                if booking is not None and booking.payment_status in {
+                    PaymentStatus.UNPAID,
+                    PaymentStatus.REFUND_PENDING,
+                }:
                     booking.payment_status = PaymentStatus.REFUNDED
 
     async def _apply_booking_settled_state(
@@ -1335,6 +1411,8 @@ class PaymentManager:
         payment_intent_id = (
             str(session_obj["payment_intent"]) if session_obj.get("payment_intent") else None
         )
+        if session_obj.get("payment_status") == "unpaid":
+            return None
         if mode == "subscription":
             await self._activate_subscription_checkout(session_obj, session_id)
             return None
@@ -1342,9 +1420,11 @@ class PaymentManager:
         tx = await self.repository.get_transaction_by_checkout_session(session_id, lock=True)
         if tx is None:
             return None
-        if tx.status == PaymentTransactionStatus.SUCCEEDED:
-            return None
-        if session_obj.get("payment_status") == "unpaid":
+        if tx.status in {
+            PaymentTransactionStatus.SUCCEEDED,
+            PaymentTransactionStatus.REFUNDED,
+            PaymentTransactionStatus.PARTIALLY_REFUNDED,
+        }:
             return None
 
         tx.status = PaymentTransactionStatus.SUCCEEDED
@@ -1359,31 +1439,13 @@ class PaymentManager:
         if booking is None:
             return None
 
-        if booking.booking_status in {BookingStatus.EXPIRED, BookingStatus.CANCELLED}:
-            tx.is_anomaly = True
-            tx.anomaly_reason = (
-                f"Late webhook payment received while booking was {booking.booking_status.value}"
-            )[:500]
-            booking.payment_status = PaymentStatus.REFUND_PENDING
-            self.session.add(
-                OutboxEvent(
-                    aggregate_type="payment",
-                    aggregate_id=tx.id,
-                    event_type="payment.late_race_detected",
-                    payload={
-                        "user_ids": [str(booking.customer_id)],
-                        "notification_type": "PAYMENT_ANOMALY",
-                        "title": "Late booking payment flagged for refund",
-                        "message": (
-                            f"Payment completed after reservation {booking.booking_reference} "
-                            f"became {booking.booking_status.value.lower()}."
-                        ),
-                        "reference_id": str(tx.id),
-                        "admin_channels": ["admin:payments", "admin:bookings"],
-                    },
-                )
+        if booking.booking_status in {BookingStatus.EXPIRED, BookingStatus.CANCELLED} or (
+            booking.payment_status == PaymentStatus.PAID
+            and tx.payment_type == PaymentType.ONE_TIME_BOOKING
+        ):
+            return self._flag_late_payment_race(
+                tx=tx, booking=booking, payment_intent_id=payment_intent_id
             )
-            return tx.id, payment_intent_id, tx.amount
 
         await self._apply_booking_settled_state(
             booking=booking,
@@ -1391,6 +1453,41 @@ class PaymentManager:
             confirmation_reason="Stripe payment completed",
         )
         return None
+
+    def _flag_late_payment_race(
+        self,
+        *,
+        tx: PaymentTransaction,
+        booking: Booking,
+        payment_intent_id: str | None,
+    ) -> tuple[UUID, str | None, Decimal]:
+        tx.is_anomaly = True
+        tx.anomaly_reason = (
+            f"Late webhook payment received while booking was {booking.booking_status.value}"
+        )[:500]
+        if booking.payment_status in {PaymentStatus.UNPAID, PaymentStatus.PARTIALLY_PAID}:
+            booking.payment_status = PaymentStatus.REFUND_PENDING
+        elif booking.payment_status != PaymentStatus.PAID:
+            booking.payment_status = PaymentStatus.REFUND_PENDING
+        self.session.add(
+            OutboxEvent(
+                aggregate_type="payment",
+                aggregate_id=tx.id,
+                event_type="payment.late_race_detected",
+                payload={
+                    "user_ids": [str(booking.customer_id)],
+                    "notification_type": "PAYMENT_ANOMALY",
+                    "title": "Late booking payment flagged for refund",
+                    "message": (
+                        f"Payment completed after reservation {booking.booking_reference} "
+                        f"became {booking.booking_status.value.lower()}."
+                    ),
+                    "reference_id": str(tx.id),
+                    "admin_channels": ["admin:payments", "admin:bookings"],
+                },
+            )
+        )
+        return tx.id, payment_intent_id, tx.amount
 
     async def _activate_subscription_checkout(
         self, session_obj: dict[str, Any], session_id: str
@@ -1491,6 +1588,30 @@ class PaymentManager:
         if period_end is not None:
             local_sub.current_period_end = period_end
 
+        amount_minor = int(invoice_obj.get("amount_paid") or 0)
+        pending_price_id = getattr(local_sub, "pending_stripe_price_id", None)
+        if pending_price_id is not None:
+            paid_amount = minor_units_to_amount(amount_minor) if amount_minor > 0 else None
+            pending_price_amount = getattr(local_sub, "pending_price_amount", None)
+            effective_at = getattr(local_sub, "price_change_effective_at", None)
+            effective_reached = (
+                effective_at is None
+                or datetime.now(UTC) >= effective_at
+                or (
+                    paid_amount is not None
+                    and pending_price_amount is not None
+                    and paid_amount == pending_price_amount
+                )
+            )
+            if effective_reached:
+                if pending_price_amount is not None:
+                    local_sub.locked_price_amount = pending_price_amount
+                local_sub.locked_stripe_price_id = pending_price_id
+                local_sub.pending_price_amount = None
+                local_sub.pending_stripe_price_id = None
+                local_sub.price_change_effective_at = None
+                local_sub.is_grandfathered = False
+
         if invoice_id:
             existing_tx = await self.session.scalar(
                 select(PaymentTransaction).where(PaymentTransaction.stripe_invoice_id == invoice_id)
@@ -1508,7 +1629,6 @@ class PaymentManager:
                         )
                         .with_for_update()
                     )
-                amount_minor = int(invoice_obj.get("amount_paid") or 0)
                 currency = str(invoice_obj.get("currency") or "inr").upper()
                 pi_id = (
                     str(invoice_obj["payment_intent"])

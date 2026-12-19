@@ -46,6 +46,22 @@ class InspectionManager:
                     and booking.booking_status != BookingStatus.ACTIVE
                 ):
                     raise ConflictException("Post-return inspection requires an active booking")
+                vehicle = await self.repository.get_vehicle(booking.vehicle_id, lock=True)
+                if vehicle is not None and data.odometer_reading < vehicle.odometer_reading:
+                    raise ConflictException(
+                        "Inspection odometer reading cannot be lower than "
+                        "the vehicle's current odometer"
+                    )
+                if data.inspection_type == InspectionType.POST_RETURN:
+                    pre_pickup = await self.repository.get_pre_pickup_inspection(booking.id)
+                    if (
+                        pre_pickup is not None
+                        and data.odometer_reading < pre_pickup.odometer_reading
+                    ):
+                        raise ConflictException(
+                            "Post-return odometer reading cannot be lower than "
+                            "the pre-pickup odometer reading"
+                        )
                 inspection = VehicleInspection(
                     booking_id=booking.id,
                     vehicle_id=booking.vehicle_id,
@@ -81,6 +97,7 @@ class InspectionManager:
                 booking_id=inspection.booking_id,
                 user_id=user_id,
                 permissions=permissions,
+                allow_released=True,
             )
             return inspection
 
@@ -97,6 +114,7 @@ class InspectionManager:
             booking_id=booking_id,
             user_id=user_id,
             permissions=permissions,
+            allow_released=True,
         )
         return await self.repository.list_for_booking(booking_id)
 
@@ -119,6 +137,7 @@ class InspectionManager:
                 booking_id=inspection.booking_id,
                 user_id=user_id,
                 permissions=permissions,
+                allow_released=True,
             )
             photo = InspectionPhoto(
                 id=photo_id,
@@ -149,6 +168,7 @@ class InspectionManager:
             booking_id=inspection.booking_id,
             user_id=user_id,
             permissions=permissions,
+            allow_released=True,
         )
         return photo
 
@@ -158,6 +178,7 @@ class InspectionManager:
         booking_id: UUID,
         user_id: UUID,
         permissions: frozenset[str],
+        allow_released: bool = False,
     ) -> None:
         if "*:*" in permissions or "inspections:manage" in permissions:
             return
@@ -167,5 +188,6 @@ class InspectionManager:
         if driver_id is None or not await self.repository.has_active_assignment(
             booking_id=booking_id,
             driver_id=driver_id,
+            allow_released=allow_released,
         ):
             raise AuthorizationException("Inspection access requires an active booking assignment")

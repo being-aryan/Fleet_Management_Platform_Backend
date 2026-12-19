@@ -197,6 +197,7 @@ class BookingManager:
         self,
         *,
         customer_id: UUID | None,
+        assigned_driver_user_id: UUID | None = None,
         offset: int,
         limit: int,
         search: str | None = None,
@@ -209,6 +210,22 @@ class BookingManager:
             conditions.append(Booking.booking_status == booking_status)
         statement = select(Booking)
         count_statement = select(func.count(Booking.id)).select_from(Booking)
+        if assigned_driver_user_id is not None:
+            statement = statement.join(
+                DriverAssignment, DriverAssignment.booking_id == Booking.id
+            ).join(Driver, Driver.id == DriverAssignment.driver_id)
+            count_statement = count_statement.join(
+                DriverAssignment, DriverAssignment.booking_id == Booking.id
+            ).join(Driver, Driver.id == DriverAssignment.driver_id)
+            conditions.extend(
+                [
+                    Driver.user_id == assigned_driver_user_id,
+                    Driver.is_active.is_(True),
+                    DriverAssignment.assignment_status.in_(
+                        (DriverAssignmentStatus.ASSIGNED, DriverAssignmentStatus.RELEASED)
+                    ),
+                ]
+            )
         if search and search.strip():
             pattern = f"%{search.strip()}%"
             statement = statement.join(Vehicle, Vehicle.id == Booking.vehicle_id).join(
@@ -237,19 +254,45 @@ class BookingManager:
         total = await self.session.scalar(count_statement.where(*conditions))
         return list(rows.all()), int(total or 0)
 
-    async def get_booking(self, booking_id: UUID, *, customer_id: UUID | None) -> Booking:
-        conditions = [Booking.id == booking_id]
-        if customer_id is not None:
-            conditions.append(Booking.customer_id == customer_id)
-        booking = await self.session.scalar(select(Booking).where(*conditions))
+    async def get_booking(
+        self,
+        booking_id: UUID,
+        *,
+        customer_id: UUID | None,
+        assigned_driver_user_id: UUID | None = None,
+    ) -> Booking:
+        query = select(Booking).where(Booking.id == booking_id)
+        if assigned_driver_user_id is not None:
+            query = (
+                query.join(DriverAssignment, DriverAssignment.booking_id == Booking.id)
+                .join(Driver, Driver.id == DriverAssignment.driver_id)
+                .where(
+                    Driver.user_id == assigned_driver_user_id,
+                    Driver.is_active.is_(True),
+                    DriverAssignment.assignment_status.in_(
+                        (DriverAssignmentStatus.ASSIGNED, DriverAssignmentStatus.RELEASED)
+                    ),
+                )
+            )
+        elif customer_id is not None:
+            query = query.where(Booking.customer_id == customer_id)
+        booking = await self.session.scalar(query)
         if booking is None:
             raise ResourceNotFoundException("Booking was not found")
         return booking
 
     async def get_history(
-        self, *, booking_id: UUID, customer_id: UUID | None
+        self,
+        *,
+        booking_id: UUID,
+        customer_id: UUID | None,
+        assigned_driver_user_id: UUID | None = None,
     ) -> list[BookingStatusHistory]:
-        await self.get_booking(booking_id, customer_id=customer_id)
+        await self.get_booking(
+            booking_id,
+            customer_id=customer_id,
+            assigned_driver_user_id=assigned_driver_user_id,
+        )
         rows = await self.session.scalars(
             select(BookingStatusHistory)
             .where(BookingStatusHistory.booking_id == booking_id)
@@ -277,7 +320,7 @@ class BookingManager:
                 raise ResourceNotFoundException("Booking was not found")
             allowed_statuses = {BookingStatus.PENDING}
             if allow_confirmed_cancellation:
-                allowed_statuses.add(BookingStatus.CONFIRMED)
+                allowed_statuses.update({BookingStatus.CONFIRMED, BookingStatus.READY_FOR_PICKUP})
             if booking.booking_status not in allowed_statuses:
                 raise ConflictException(
                     "Confirmed or active bookings cannot be cancelled without refund processing"
@@ -378,13 +421,20 @@ class BookingManager:
                 await self.session.flush()
                 driver = await self.session.scalar(
                     select(Driver)
-                    .where(Driver.id == driver_id, Driver.is_active.is_(True))
+                    .join(User, User.id == Driver.user_id)
+                    .where(
+                        Driver.id == driver_id,
+                        Driver.is_active.is_(True),
+                        User.deleted_at.is_(None),
+                        User.is_active.is_(True),
+                        User.is_blocked.is_(False),
+                    )
                     .with_for_update()
                 )
                 if (
                     driver is None
                     or driver.verification_status != "VERIFIED"
-                    or driver.license_expiry_date < datetime.now(UTC).date()
+                    or driver.license_expiry_date < booking.end_datetime.astimezone(UTC).date()
                 ):
                     raise ResourceNotFoundException("Verified active driver was not found")
                 assignment = DriverAssignment(
@@ -440,6 +490,11 @@ class BookingManager:
                 BookingStatus.READY_FOR_PICKUP,
             }:
                 raise ConflictException("Only confirmed bookings can be picked up")
+            if getattr(booking, "payment_status", None) in {
+                PaymentStatus.UNPAID,
+                PaymentStatus.FAILED,
+            }:
+                raise ConflictException("Booking payment must be completed before pickup")
             if booking.rental_type == RentalType.SELF_DRIVE:
                 customer = await self.session.scalar(
                     select(User).where(User.id == booking.customer_id).with_for_update()
@@ -453,9 +508,18 @@ class BookingManager:
                     raise ConflictException("A current verified driving license is required")
             else:
                 assignment_id = await self.session.scalar(
-                    select(DriverAssignment.id).where(
+                    select(DriverAssignment.id)
+                    .join(Driver, Driver.id == DriverAssignment.driver_id)
+                    .join(User, User.id == Driver.user_id)
+                    .where(
                         DriverAssignment.booking_id == booking.id,
                         DriverAssignment.assignment_status == DriverAssignmentStatus.ASSIGNED,
+                        Driver.is_active.is_(True),
+                        Driver.verification_status == "VERIFIED",
+                        Driver.license_expiry_date >= datetime.now(UTC).date(),
+                        User.deleted_at.is_(None),
+                        User.is_active.is_(True),
+                        User.is_blocked.is_(False),
                     )
                 )
                 if assignment_id is None:
@@ -651,8 +715,10 @@ class BookingManager:
                     )
                 ).all()
             )
+            expired_booking_ids: list[UUID] = []
             for booking in bookings:
                 booking.booking_status = BookingStatus.EXPIRED
+                expired_booking_ids.append(booking.id)
                 history = BookingStatusHistory(
                     booking_id=booking.id,
                     old_status=BookingStatus.PENDING,
@@ -677,9 +743,11 @@ class BookingManager:
                         },
                     )
                 )
+                expired_count += 1
+            if expired_booking_ids:
                 blocks = await self.session.scalars(
                     select(VehicleTimeBlock).where(
-                        VehicleTimeBlock.booking_id == booking.id,
+                        VehicleTimeBlock.booking_id.in_(expired_booking_ids),
                         VehicleTimeBlock.is_active.is_(True),
                     )
                 )
@@ -687,7 +755,7 @@ class BookingManager:
                     block.is_active = False
                 driver_blocks = await self.session.scalars(
                     select(DriverTimeBlock).where(
-                        DriverTimeBlock.booking_id == booking.id,
+                        DriverTimeBlock.booking_id.in_(expired_booking_ids),
                         DriverTimeBlock.is_active.is_(True),
                     )
                 )
@@ -695,14 +763,13 @@ class BookingManager:
                     driver_block.is_active = False
                 assignments = await self.session.scalars(
                     select(DriverAssignment).where(
-                        DriverAssignment.booking_id == booking.id,
+                        DriverAssignment.booking_id.in_(expired_booking_ids),
                         DriverAssignment.assignment_status == DriverAssignmentStatus.ASSIGNED,
                     )
                 )
                 for assignment in assignments.all():
                     assignment.assignment_status = DriverAssignmentStatus.CANCELLED
                     assignment.released_at = now
-                expired_count += 1
             await self.session.flush()
         return expired_count
 
@@ -730,18 +797,19 @@ class BookingManager:
         )
         if option is None:
             raise ConflictException("This vehicle does not support the selected rental type")
-        pickup_branch = await self.session.scalar(
-            select(Branch).where(
-                Branch.id == data.pickup_branch_id,
-                Branch.is_active.is_(True),
-            )
+        pickup_branch_query = select(Branch).where(
+            Branch.id == data.pickup_branch_id,
+            Branch.is_active.is_(True),
         )
-        dropoff_branch = await self.session.scalar(
-            select(Branch).where(
-                Branch.id == data.dropoff_branch_id,
-                Branch.is_active.is_(True),
-            )
+        dropoff_branch_query = select(Branch).where(
+            Branch.id == data.dropoff_branch_id,
+            Branch.is_active.is_(True),
         )
+        if lock_vehicle:
+            pickup_branch_query = pickup_branch_query.with_for_update()
+            dropoff_branch_query = dropoff_branch_query.with_for_update()
+        pickup_branch = await self.session.scalar(pickup_branch_query)
+        dropoff_branch = await self.session.scalar(dropoff_branch_query)
         if pickup_branch is None or dropoff_branch is None:
             raise ResourceNotFoundException("Active pickup and dropoff branches were not found")
         if pickup_branch.id != vehicle.branch_id:
@@ -800,6 +868,12 @@ class BookingManager:
                     BookingStatus.ACTIVE,
                 }:
                     raise ConflictException("Only upcoming or active bookings can be extended")
+                if (
+                    booking.booking_status == BookingStatus.PENDING
+                    and booking.expires_at is not None
+                    and booking.expires_at <= datetime.now(UTC)
+                ):
+                    raise ConflictException("Pending reservation has expired")
                 if new_end_datetime.astimezone(UTC) <= booking.end_datetime.astimezone(UTC):
                     raise InvalidRequestException(
                         "new_end_datetime must be after the current booking end time"

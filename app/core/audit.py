@@ -20,12 +20,21 @@ from app.models.fleet_model import (
     VehicleImage,
     VehicleRentalOption,
 )
-from app.models.identity_model import OtpVerification, User, UserRole, UserSession
+from app.models.identity_model import (
+    OtpVerification,
+    Role,
+    RolePermission,
+    User,
+    UserRole,
+    UserSession,
+)
 from app.models.inspection_model import VehicleInspection
 from app.models.invoice_model import Invoice
 from app.models.maintenance_model import MaintenanceRecord
 from app.models.payment_method_model import PaymentMethod
+from app.models.payment_model import CustomerSubscription, PaymentTransaction, SubscriptionPlan
 from app.models.review_model import Review
+from app.models.support_model import FaqItem, StaticContent, SupportTicket
 
 AuditRequestContext = dict[str, str | None]
 _request_context: ContextVar[AuditRequestContext | None] = ContextVar(
@@ -50,13 +59,21 @@ _sensitive_markers = (
 _audited_models = (
     Branch,
     Booking,
+    CustomerSubscription,
     Driver,
     DriverAssignment,
+    FaqItem,
     Invoice,
     MaintenanceRecord,
     OtpVerification,
     PaymentMethod,
+    PaymentTransaction,
     Review,
+    Role,
+    RolePermission,
+    StaticContent,
+    SubscriptionPlan,
+    SupportTicket,
     User,
     UserRole,
     UserSession,

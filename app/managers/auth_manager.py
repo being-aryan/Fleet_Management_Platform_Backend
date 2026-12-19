@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import json
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -29,7 +30,9 @@ from app.core.token_revocation import (
 )
 from app.models.identity_model import (
     LicenseVerificationStatus,
+    Permission,
     Role,
+    RolePermission,
     User,
     UserRole,
     UserSession,
@@ -280,7 +283,7 @@ class AuthManager:
                     refresh_token_hash=token_hash,
                     access_token_id=access_token_id,
                     device_name=device_name,
-                    ip_address=ip_address if ip_address != "unknown" else None,
+                    ip_address=_validated_inet_ip(ip_address),
                     expires_at=create_token_expiry(),
                 )
             )
@@ -683,8 +686,17 @@ class AuthManager:
         role_names: list[str],
     ) -> UserAdminResponse:
         is_super_admin = "SUPER_ADMIN" in actor_roles or "*:*" in actor_permissions
-        if "SUPER_ADMIN" in role_names and not is_super_admin:
-            raise AuthorizationException("Only super administrators can assign SUPER_ADMIN")
+        privileged_roles = {"SUPER_ADMIN", "ADMIN"}
+        privileged_perms = {"*:*", "admins:manage", "roles:manage", "users:manage"}
+        if not is_super_admin:
+            if "SUPER_ADMIN" in role_names:
+                raise AuthorizationException("Only super administrators can assign SUPER_ADMIN")
+            if target_id == actor_id:
+                raise AuthorizationException("Administrators cannot modify their own roles")
+            if set(role_names) & privileged_roles:
+                raise AuthorizationException(
+                    "Only super administrators can assign administrator roles"
+                )
         set_audit_actor(self.session, actor_id)
         new_token_version: int | None = None
         async with self.session.begin():
@@ -695,6 +707,20 @@ class AuthManager:
             )
             if user is None:
                 raise ResourceNotFoundException("User was not found")
+            if not is_super_admin:
+                current_role_names = set(
+                    (
+                        await self.session.scalars(
+                            select(Role.name)
+                            .join(UserRole, UserRole.role_id == Role.id)
+                            .where(UserRole.user_id == user.id)
+                        )
+                    ).all()
+                )
+                if current_role_names & privileged_roles:
+                    raise AuthorizationException(
+                        "Only super administrators can modify administrator roles"
+                    )
             roles = list(
                 (await self.session.scalars(select(Role).where(Role.name.in_(role_names)))).all()
             )
@@ -702,6 +728,20 @@ class AuthManager:
             missing = [name for name in role_names if name not in found_by_name]
             if missing:
                 raise ResourceNotFoundException(f"Roles not found: {', '.join(missing)}")
+            if not is_super_admin and roles:
+                requested_perms = set(
+                    (
+                        await self.session.scalars(
+                            select(Permission.name)
+                            .join(RolePermission, RolePermission.permission_id == Permission.id)
+                            .where(RolePermission.role_id.in_([role.id for role in roles]))
+                        )
+                    ).all()
+                )
+                if requested_perms & privileged_perms:
+                    raise AuthorizationException(
+                        "Only super administrators can assign privileged roles"
+                    )
             existing = list(
                 (
                     await self.session.scalars(select(UserRole).where(UserRole.user_id == user.id))
@@ -837,7 +877,18 @@ class AuthManager:
         if token_version is not None:
             await cache_token_version(self.redis, user_id=user_id, token_version=token_version)
 
-    async def set_user_blocked(self, *, actor_id: UUID, target_id: UUID, is_blocked: bool) -> User:
+    async def set_user_blocked(
+        self,
+        *,
+        actor_id: UUID,
+        target_id: UUID,
+        is_blocked: bool,
+        actor_permissions: frozenset[str] = frozenset(),
+        actor_roles: frozenset[str] = frozenset(),
+    ) -> User:
+        if target_id == actor_id:
+            raise AuthorizationException("You cannot block or unblock your own account")
+        is_super_admin = "SUPER_ADMIN" in actor_roles or "*:*" in actor_permissions
         set_audit_actor(self.session, actor_id)
         async with self.session.begin():
             user = await self.session.scalar(
@@ -847,6 +898,20 @@ class AuthManager:
             )
             if user is None:
                 raise ResourceNotFoundException("User was not found")
+            if not is_super_admin:
+                target_roles = set(
+                    (
+                        await self.session.scalars(
+                            select(Role.name)
+                            .join(UserRole, UserRole.role_id == Role.id)
+                            .where(UserRole.user_id == user.id)
+                        )
+                    ).all()
+                )
+                if target_roles & {"SUPER_ADMIN", "ADMIN"}:
+                    raise AuthorizationException(
+                        "Only super administrators can change administrator account status"
+                    )
             if user.is_blocked != is_blocked:
                 user.is_blocked = is_blocked
                 user.token_version += 1
@@ -858,6 +923,15 @@ class AuthManager:
             token_version = user.token_version
         await cache_token_version(self.redis, user_id=target_id, token_version=token_version)
         return user
+
+
+def _validated_inet_ip(raw_ip: str | None) -> str | None:
+    if not raw_ip or raw_ip == "unknown":
+        return None
+    try:
+        return str(ipaddress.ip_address(raw_ip.strip()))
+    except ValueError:
+        return None
 
 
 def create_token_expiry() -> datetime:

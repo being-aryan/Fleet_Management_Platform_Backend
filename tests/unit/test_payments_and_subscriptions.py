@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
 from app.common.utils.pricing import calculate_booking_price, calculate_cancellation_refund
@@ -49,6 +50,7 @@ from app.models.payment_model import (
     PaymentTransactionStatus,
     PaymentType,
     SubscriptionInterval,
+    SubscriptionPlan,
     SubscriptionStatus,
 )
 from app.schemas.payment_schema import (
@@ -63,6 +65,7 @@ from app.schemas.payment_schema import (
     SubscriptionChangePlanRequest,
     SubscriptionCheckoutRequest,
     SubscriptionPlanCreate,
+    SubscriptionPlanUpdate,
 )
 
 
@@ -112,6 +115,7 @@ class FakeGateway(StripePaymentGateway):
         self.retrieved_sessions: dict[str, dict[str, object]] = {}
         self.resumed_subscriptions: list[str] = []
         self.plan_changes: list[dict[str, object]] = []
+        self.created_prices: list[dict[str, object]] = []
         self.fail_refund: bool = False
 
     async def create_customer(self, *, email: str, name: str, metadata: dict[str, str]) -> str:
@@ -134,6 +138,10 @@ class FakeGateway(StripePaymentGateway):
         self, **kwargs: object
     ) -> StripeProductPriceResult:
         return StripeProductPriceResult(product_id="prod_test_1", price_id="price_test_1")
+
+    async def create_subscription_price(self, **kwargs: object) -> str:
+        self.created_prices.append(kwargs)
+        return f"price_updated_{len(self.created_prices)}"
 
     async def create_subscription_checkout_session(
         self, **kwargs: object
@@ -1205,3 +1213,156 @@ def test_stripe_2026_nested_invoice_and_subscription_period_parsing() -> None:
     )
     assert start is not None and end is not None
     assert end > start
+
+
+def test_subscription_plan_update_schema_rejects_null_price_and_policy_only() -> None:
+    with pytest.raises(ValidationError, match="At least one field"):
+        SubscriptionPlanUpdate(existing_subscribers_policy="GRANDFATHER")
+    with pytest.raises(ValidationError, match="price_amount cannot be null"):
+        SubscriptionPlanUpdate(price_amount=None)
+
+
+@pytest.mark.asyncio
+async def test_plan_price_update_grandfathering_and_notice() -> None:
+    plan_id = uuid4()
+    plan = SubscriptionPlan(
+        id=plan_id,
+        code="PRO_MONTHLY",
+        name="Pro Monthly",
+        description="Monthly fleet pass",
+        interval=SubscriptionInterval.MONTH,
+        interval_count=1,
+        price_amount=Decimal("999.00"),
+        currency="INR",
+        discount_percent=Decimal("10.00"),
+        waive_security_deposit=False,
+        stripe_product_id="prod_pro_1",
+        stripe_price_id="price_old_1",
+        is_active=True,
+    )
+    active_sub = CustomerSubscription(
+        id=uuid4(),
+        user_id=uuid4(),
+        plan_id=plan_id,
+        status=SubscriptionStatus.ACTIVE,
+        stripe_customer_id="cus_1",
+        stripe_subscription_id="sub_stripe_1",
+        locked_price_amount=None,
+        locked_stripe_price_id=None,
+        is_grandfathered=False,
+    )
+
+    session = make_session(scalar_results=[plan, plan])
+    scalars_mock = Mock()
+    scalars_mock.all.return_value = [active_sub]
+    session.scalars = AsyncMock(return_value=scalars_mock)
+    gateway = FakeGateway()
+
+    updated = await SubscriptionManager(session, gateway=gateway).update_plan(
+        plan_id=plan_id,
+        actor_id=uuid4(),
+        data=SubscriptionPlanUpdate(
+            price_amount=Decimal("1299.00"),
+            existing_subscribers_policy="GRANDFATHER",
+            notify_existing_subscribers=True,
+        ),
+    )
+
+    assert updated.price_amount == Decimal("1299.00")
+    assert updated.stripe_price_id == "price_updated_1"
+    assert len(gateway.created_prices) == 1
+    assert gateway.created_prices[0]["deactivate_price_id"] == "price_old_1"
+    assert gateway.plan_changes == []
+    assert active_sub.is_grandfathered is True
+    assert active_sub.locked_price_amount == Decimal("999.00")
+    assert active_sub.locked_stripe_price_id == "price_old_1"
+    assert active_sub.pending_price_amount is None
+    assert active_sub.price_change_notified_at is not None
+
+    outbox_events = [
+        call.args[0] for call in session.add.call_args_list if isinstance(call.args[0], OutboxEvent)
+    ]
+    assert len(outbox_events) == 1
+    assert outbox_events[0].payload["notification_type"] == "SUBSCRIPTION_RATE_GRANDFATHERED"
+
+
+@pytest.mark.asyncio
+async def test_plan_price_update_migrate_next_cycle_and_webhook_promotion() -> None:
+    plan_id = uuid4()
+    renewal_end = datetime.now(UTC) + timedelta(days=20)
+    plan = SubscriptionPlan(
+        id=plan_id,
+        code="GOLD_MONTHLY",
+        name="Gold Monthly",
+        description="Gold membership",
+        interval=SubscriptionInterval.MONTH,
+        interval_count=1,
+        price_amount=Decimal("1499.00"),
+        currency="INR",
+        discount_percent=Decimal("15.00"),
+        waive_security_deposit=True,
+        stripe_product_id="prod_gold_1",
+        stripe_price_id="price_gold_old",
+        is_active=True,
+    )
+    active_sub = CustomerSubscription(
+        id=uuid4(),
+        user_id=uuid4(),
+        plan_id=plan_id,
+        status=SubscriptionStatus.ACTIVE,
+        stripe_customer_id="cus_2",
+        stripe_subscription_id="sub_stripe_2",
+        locked_price_amount=Decimal("1499.00"),
+        locked_stripe_price_id="price_gold_old",
+        current_period_end=renewal_end,
+        is_grandfathered=False,
+    )
+
+    session = make_session(scalar_results=[plan, plan])
+    first_scalars = Mock()
+    first_scalars.all.return_value = [active_sub]
+    second_scalars = Mock()
+    second_scalars.all.return_value = [active_sub]
+    session.scalars = AsyncMock(side_effect=[first_scalars, second_scalars])
+    gateway = FakeGateway()
+
+    await SubscriptionManager(session, gateway=gateway).update_plan(
+        plan_id=plan_id,
+        actor_id=uuid4(),
+        data=SubscriptionPlanUpdate(
+            price_amount=Decimal("1799.00"),
+            existing_subscribers_policy="MIGRATE_NEXT_CYCLE",
+        ),
+    )
+
+    assert len(gateway.plan_changes) == 1
+    assert gateway.plan_changes[0]["subscription_id"] == "sub_stripe_2"
+    assert gateway.plan_changes[0]["new_price_id"] == "price_updated_1"
+    assert gateway.plan_changes[0]["proration_behavior"] == "none"
+    assert active_sub.is_grandfathered is False
+    assert active_sub.locked_price_amount == Decimal("1499.00")
+    assert active_sub.pending_price_amount == Decimal("1799.00")
+    assert active_sub.pending_stripe_price_id == "price_updated_1"
+    assert active_sub.price_change_effective_at == renewal_end
+
+    outbox_events = [
+        call.args[0] for call in session.add.call_args_list if isinstance(call.args[0], OutboxEvent)
+    ]
+    assert len(outbox_events) == 1
+    assert outbox_events[0].payload["notification_type"] == "SUBSCRIPTION_PRICE_CHANGE_NOTICE"
+
+    webhook_session = make_session(scalar_results=[active_sub, None])
+    await PaymentManager(webhook_session, gateway=gateway)._on_invoice_paid(
+        {
+            "id": "in_renew_1799",
+            "subscription": "sub_stripe_2",
+            "amount_paid": 179900,
+            "currency": "inr",
+            "payment_intent": "pi_renew_1",
+        }
+    )
+    assert active_sub.locked_price_amount == Decimal("1799.00")
+    assert active_sub.locked_stripe_price_id == "price_updated_1"
+    assert active_sub.pending_price_amount is None
+    assert active_sub.pending_stripe_price_id is None
+    assert active_sub.price_change_effective_at is None

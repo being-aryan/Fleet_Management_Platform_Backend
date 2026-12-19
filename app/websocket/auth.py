@@ -21,8 +21,12 @@ def validate_websocket_origin(websocket: WebSocket) -> None:
     origin = websocket.headers.get("origin")
     if origin is None:
         return
-    allowed_origins = get_settings().cors_origins
-    if allowed_origins and origin not in allowed_origins:
+    settings = get_settings()
+    allowed_origins = settings.cors_origins
+    if allowed_origins:
+        if origin not in allowed_origins:
+            raise AuthenticationException("WebSocket origin is not allowed")
+    elif getattr(settings, "environment", "local") != "local":
         raise AuthenticationException("WebSocket origin is not allowed")
 
 

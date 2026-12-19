@@ -24,6 +24,7 @@ def production_settings(**overrides: object) -> Settings:
         "s3_access_key_id": "access-key",
         "s3_secret_access_key": "secret-key",
         "cors_origins": ["https://fleet.example.com"],
+        "stripe_webhook_secret": "whsec_production_secret_value",
     }
     values.update(overrides)
     return Settings(**values)
@@ -63,3 +64,15 @@ def test_production_settings_reject_plaintext_redis() -> None:
 def test_otp_hmac_secret_must_be_long_enough() -> None:
     with pytest.raises(ValidationError, match="OTP HMAC secret"):
         Settings(_env_file=None, otp_hmac_secret="short")
+
+
+def test_production_settings_require_stripe_webhook_secret_and_aliases() -> None:
+    with pytest.raises(ValidationError, match="STRIPE_WEBHOOK_SECRET"):
+        production_settings(stripe_webhook_secret="")
+    with pytest.raises(ValidationError, match="STRIPE_WEBHOOK_SECRET"):
+        production_settings(stripe_webhook_secret=None)
+
+    prod_alias = production_settings(environment="PROD")
+    assert prod_alias.environment == "production"
+    live_alias = production_settings(environment="LIVE")
+    assert live_alias.environment == "production"

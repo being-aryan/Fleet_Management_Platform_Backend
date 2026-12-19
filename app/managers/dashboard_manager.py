@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import InvalidRequestException
 from app.models.booking_model import BookingStatus
 from app.models.fleet_model import VehicleOperationalStatus
-from app.repositories.dashboard_repository import DashboardRepository
+from app.repositories.dashboard_repository import DashboardRepository, end_of_day_exclusive
 from app.schemas.dashboard_schema import (
     CityDistribution,
     DashboardBookings,
@@ -55,7 +55,7 @@ class DashboardManager:
             util_start, util_end = window_start, window_end
         else:
             util_start = datetime.combine(resolved_start, time.min, tzinfo=UTC)
-            util_end = datetime.combine(resolved_end + timedelta(days=1), time.min, tzinfo=UTC)
+            util_end = end_of_day_exclusive(resolved_end)
         utilization = await self.utilization(start_datetime=util_start, end_datetime=util_end)
         revenue = await self.revenue(start_date=resolved_start, end_date=resolved_end)
         return DashboardResponse(
@@ -83,7 +83,8 @@ class DashboardManager:
         by_status = {item["status"]: item["count"] for item in counts}
         trends = await self.repository.booking_trend(
             start_date=start,
-            end_date=end + timedelta(days=1),
+            end_date=end,
+            end_datetime=end_of_day_exclusive(end),
         )
         return DashboardBookings(
             status_breakdown=[

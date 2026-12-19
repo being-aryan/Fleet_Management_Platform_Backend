@@ -20,11 +20,11 @@ class RequestIDMiddleware:
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=request_id)
         client = scope.get("client")
-        forwarded_for: str | None = None
+        forwarded_values: list[str] = []
         for header_name, header_value in scope.get("headers", []):
             if header_name.lower() == b"x-forwarded-for":
-                forwarded_for = header_value.decode("latin-1")
-                break
+                forwarded_values.append(header_value.decode("latin-1"))
+        forwarded_for = ", ".join(forwarded_values) if forwarded_values else None
         resolved_ip = resolve_client_ip(str(client[0]) if client else None, forwarded_for)
         ip_address = None if resolved_ip == "unknown" else resolved_ip
         audit_context_token = set_audit_request_context(

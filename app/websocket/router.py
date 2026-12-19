@@ -62,12 +62,13 @@ async def websocket_notifications(websocket: WebSocket) -> None:
         done, pending = await asyncio.wait(
             {receive_task, relay_task}, return_when=asyncio.FIRST_COMPLETED
         )
-        for task in done:
-            task.result()
         for task in pending:
             task.cancel()
+        for task in pending:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        for task in done:
+            task.result()
     except WebSocketDisconnect:
         return
     finally:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import select
@@ -9,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.audit import set_audit_actor
-from app.core.exceptions import ConflictException, ResourceNotFoundException
+from app.core.exceptions import (
+    ConflictException,
+    ExternalServiceException,
+    InvalidRequestException,
+    ResourceNotFoundException,
+)
 from app.integrations.payments import PaymentGateway, StripePaymentGateway, minor_units_to_amount
 from app.managers.payment_manager import (
     STRIPE_SUBSCRIPTION_STATUS_MAP,
@@ -105,6 +111,87 @@ class SubscriptionManager:
     async def update_plan(
         self, *, plan_id: UUID, actor_id: UUID, data: SubscriptionPlanUpdate
     ) -> SubscriptionPlan:
+        non_model_fields = {"existing_subscribers_policy", "notify_existing_subscribers"}
+        migration_targets: list[tuple[UUID, str]] = []
+
+        async with self.session.begin():
+            plan = await self.session.scalar(
+                select(SubscriptionPlan).where(SubscriptionPlan.id == plan_id).with_for_update()
+            )
+            if plan is None:
+                raise ResourceNotFoundException("Subscription plan was not found")
+
+            price_changed = data.price_amount is not None and data.price_amount != plan.price_amount
+            old_price_amount = plan.price_amount
+            old_stripe_price_id = plan.stripe_price_id
+            product_id = plan.stripe_product_id
+            plan_code = plan.code
+            plan_name = data.name or plan.name
+            plan_description = (
+                data.description if "description" in data.model_fields_set else plan.description
+            )
+            plan_currency = plan.currency
+            plan_interval = plan.interval.value
+            plan_interval_count = plan.interval_count
+
+            if price_changed and data.existing_subscribers_policy == "MIGRATE_NEXT_CYCLE":
+                live_rows = (
+                    await self.session.scalars(
+                        select(CustomerSubscription).where(
+                            CustomerSubscription.plan_id == plan.id,
+                            CustomerSubscription.status.in_(
+                                (
+                                    SubscriptionStatus.ACTIVE,
+                                    SubscriptionStatus.TRIALING,
+                                    SubscriptionStatus.PAST_DUE,
+                                )
+                            ),
+                        )
+                    )
+                ).all()
+                migration_targets = [
+                    (sub.id, sub.stripe_subscription_id)
+                    for sub in live_rows
+                    if sub.stripe_subscription_id
+                ]
+
+        new_product_id = product_id
+        new_stripe_price_id = old_stripe_price_id
+        migrated_sub_ids: set[UUID] = set()
+        if price_changed and data.price_amount is not None:
+            if not product_id:
+                stripe_ids = await self.gateway.create_subscription_product_and_price(
+                    name=plan_name,
+                    description=plan_description,
+                    amount=data.price_amount,
+                    currency=plan_currency,
+                    interval=plan_interval,
+                    interval_count=plan_interval_count,
+                    metadata={"plan_code": plan_code},
+                )
+                new_product_id = stripe_ids.product_id
+                new_stripe_price_id = stripe_ids.price_id
+            else:
+                new_stripe_price_id = await self.gateway.create_subscription_price(
+                    product_id=product_id,
+                    amount=data.price_amount,
+                    currency=plan_currency,
+                    interval=plan_interval,
+                    interval_count=plan_interval_count,
+                    metadata={"plan_code": plan_code},
+                    deactivate_price_id=old_stripe_price_id,
+                )
+            for sub_id, stripe_sub_id in migration_targets:
+                if new_stripe_price_id is None:
+                    raise InvalidRequestException("Stripe price id could not be created")
+                await self.gateway.update_subscription_price(
+                    stripe_subscription_id=stripe_sub_id,
+                    new_price_id=new_stripe_price_id,
+                    proration_behavior="none",
+                )
+                migrated_sub_ids.add(sub_id)
+
+        now = datetime.now(UTC)
         set_audit_actor(self.session, actor_id)
         async with self.session.begin():
             plan = await self.session.scalar(
@@ -112,8 +199,105 @@ class SubscriptionManager:
             )
             if plan is None:
                 raise ResourceNotFoundException("Subscription plan was not found")
-            for field, value in data.model_dump(exclude_unset=True).items():
+
+            for field, value in data.model_dump(
+                exclude_unset=True, exclude=non_model_fields | {"price_amount"}
+            ).items():
                 setattr(plan, field, value)
+
+            if price_changed and data.price_amount is not None:
+                new_price = data.price_amount
+                plan.price_amount = new_price
+                plan.stripe_product_id = new_product_id
+                plan.stripe_price_id = new_stripe_price_id
+
+                affected_subs = (
+                    await self.session.scalars(
+                        select(CustomerSubscription)
+                        .where(
+                            CustomerSubscription.plan_id == plan.id,
+                            CustomerSubscription.status.in_(
+                                (
+                                    SubscriptionStatus.ACTIVE,
+                                    SubscriptionStatus.TRIALING,
+                                    SubscriptionStatus.PAST_DUE,
+                                )
+                            ),
+                        )
+                        .with_for_update()
+                    )
+                ).all()
+
+                for sub in affected_subs:
+                    locked_amt: Decimal = (
+                        sub.locked_price_amount
+                        if sub.locked_price_amount is not None
+                        else old_price_amount
+                    )
+                    locked_price_id = sub.locked_stripe_price_id or old_stripe_price_id
+                    sub.locked_price_amount = locked_amt
+                    sub.locked_stripe_price_id = locked_price_id
+
+                    if data.existing_subscribers_policy == "GRANDFATHER":
+                        sub.is_grandfathered = True
+                        sub.pending_price_amount = None
+                        sub.pending_stripe_price_id = None
+                        sub.price_change_effective_at = None
+                        if data.notify_existing_subscribers:
+                            sub.price_change_notified_at = now
+                            self.session.add(
+                                OutboxEvent(
+                                    aggregate_type="subscription",
+                                    aggregate_id=sub.id,
+                                    event_type="subscription.plan_rate_updated",
+                                    payload={
+                                        "user_ids": [str(sub.user_id)],
+                                        "notification_type": "SUBSCRIPTION_RATE_GRANDFATHERED",
+                                        "title": (
+                                            f"{plan.name} rate updated — your price is protected"
+                                        ),
+                                        "message": (
+                                            f"The public rate for {plan.name} changed to "
+                                            f"{new_price} {plan.currency}, but your existing "
+                                            f"membership remains grandfathered at "
+                                            f"{locked_amt} {plan.currency}."
+                                        ),
+                                        "reference_id": str(sub.id),
+                                        "admin_channels": [],
+                                    },
+                                )
+                            )
+                    else:
+                        if sub.stripe_subscription_id and sub.id not in migrated_sub_ids:
+                            continue
+                        effective_at = sub.current_period_end or now
+                        sub.is_grandfathered = False
+                        sub.pending_price_amount = new_price
+                        sub.pending_stripe_price_id = new_stripe_price_id
+                        sub.price_change_effective_at = effective_at
+                        sub.price_change_notified_at = now
+                        self.session.add(
+                            OutboxEvent(
+                                aggregate_type="subscription",
+                                aggregate_id=sub.id,
+                                event_type="subscription.price_change_scheduled",
+                                payload={
+                                    "user_ids": [str(sub.user_id)],
+                                    "notification_type": "SUBSCRIPTION_PRICE_CHANGE_NOTICE",
+                                    "title": f"Upcoming price change for {plan.name}",
+                                    "message": (
+                                        f"Your {plan.name} renewal rate will change from "
+                                        f"{locked_amt} {plan.currency} to {new_price} "
+                                        f"{plan.currency} on {effective_at.date().isoformat()}. "
+                                        "You can cancel anytime before renewal if you prefer not "
+                                        "to continue."
+                                    ),
+                                    "reference_id": str(sub.id),
+                                    "admin_channels": [],
+                                },
+                            )
+                        )
+
             await self.session.flush()
             await self.session.refresh(plan)
         return plan
@@ -182,6 +366,7 @@ class SubscriptionManager:
             self.session, self.gateway, user_id=user_id
         )
 
+        stale_stripe_sessions: list[str] = []
         async with self.session.begin():
             if reusable_sub_id is not None:
                 sub_record = await self.session.scalar(
@@ -193,12 +378,32 @@ class SubscriptionManager:
                     raise ResourceNotFoundException("Subscription draft was not found")
                 sub_record.plan_id = data.plan_id
                 sub_record.stripe_customer_id = stripe_customer_id
+                sub_record.locked_price_amount = plan_amount
+                sub_record.locked_stripe_price_id = stripe_price_id
+                sub_record.is_grandfathered = False
+                sub_record.pending_price_amount = None
+                sub_record.pending_stripe_price_id = None
+                sub_record.price_change_effective_at = None
+                prior_pending = (
+                    await self.session.scalars(
+                        select(PaymentTransaction).where(
+                            PaymentTransaction.subscription_id == sub_record.id,
+                            PaymentTransaction.status == PaymentTransactionStatus.PENDING,
+                        )
+                    )
+                ).all()
+                for prior_tx in prior_pending:
+                    if prior_tx.stripe_checkout_session_id:
+                        stale_stripe_sessions.append(prior_tx.stripe_checkout_session_id)
             else:
                 sub_record = CustomerSubscription(
                     user_id=user_id,
                     plan_id=data.plan_id,
                     status=SubscriptionStatus.INCOMPLETE,
                     stripe_customer_id=stripe_customer_id,
+                    locked_price_amount=plan_amount,
+                    locked_stripe_price_id=stripe_price_id,
+                    is_grandfathered=False,
                 )
                 self.session.add(sub_record)
             await self.session.flush()
@@ -218,30 +423,54 @@ class SubscriptionManager:
             idempotency_key=f"sub-checkout-{user_id}-{cleaned_key}",
         )
 
-        async with self.session.begin():
-            locked_sub = await self.session.scalar(
-                select(CustomerSubscription)
-                .where(CustomerSubscription.id == sub_uuid)
-                .with_for_update()
-            )
-            if locked_sub is not None:
-                locked_sub.stripe_latest_checkout_session_id = session_res.session_id
-            self.session.add(
-                PaymentTransaction(
-                    user_id=user_id,
-                    subscription_id=sub_uuid,
-                    payment_type=PaymentType.SUBSCRIPTION_INVOICE,
-                    provider="STRIPE",
-                    status=PaymentTransactionStatus.PENDING,
-                    amount=plan_amount,
-                    currency=plan_currency,
-                    stripe_checkout_session_id=session_res.session_id,
-                    checkout_url=session_res.url,
-                    idempotency_key=cleaned_key,
-                    extra_data={"plan_id": str(data.plan_id)},
+        try:
+            async with self.session.begin():
+                locked_sub = await self.session.scalar(
+                    select(CustomerSubscription)
+                    .where(CustomerSubscription.id == sub_uuid)
+                    .with_for_update()
                 )
-            )
-            await self.session.flush()
+                if locked_sub is not None:
+                    locked_sub.stripe_latest_checkout_session_id = session_res.session_id
+                if reusable_sub_id is not None:
+                    prior_pending = (
+                        await self.session.scalars(
+                            select(PaymentTransaction)
+                            .where(
+                                PaymentTransaction.subscription_id == sub_uuid,
+                                PaymentTransaction.status == PaymentTransactionStatus.PENDING,
+                            )
+                            .with_for_update()
+                        )
+                    ).all()
+                    for prior_tx in prior_pending:
+                        prior_tx.status = PaymentTransactionStatus.EXPIRED
+                        prior_tx.failure_reason = "Superseded by a newer subscription checkout"
+                self.session.add(
+                    PaymentTransaction(
+                        user_id=user_id,
+                        subscription_id=sub_uuid,
+                        payment_type=PaymentType.SUBSCRIPTION_INVOICE,
+                        provider="STRIPE",
+                        status=PaymentTransactionStatus.PENDING,
+                        amount=plan_amount,
+                        currency=plan_currency,
+                        stripe_checkout_session_id=session_res.session_id,
+                        checkout_url=session_res.url,
+                        idempotency_key=cleaned_key,
+                        extra_data={"plan_id": str(data.plan_id)},
+                    )
+                )
+                await self.session.flush()
+        except IntegrityError as error:
+            raise ConflictException("This Idempotency-Key was already used") from error
+
+        for stale_session_id in stale_stripe_sessions:
+            if stale_session_id != session_res.session_id:
+                try:
+                    await self.gateway.expire_checkout_session(session_id=stale_session_id)
+                except ExternalServiceException:
+                    continue
 
         return SubscriptionCheckoutResponse(
             subscription_id=sub_uuid,
@@ -357,6 +586,7 @@ class SubscriptionManager:
                 raise ConflictException("Target subscription plan has no Stripe price configured")
             stripe_sub_id = sub.stripe_subscription_id
             new_price_id = new_plan.stripe_price_id
+            new_price_amount = getattr(new_plan, "price_amount", None)
             sub_id = sub.id
 
         stripe_sub = await self.gateway.update_subscription_price(
@@ -375,6 +605,12 @@ class SubscriptionManager:
             if sub is None:
                 raise ResourceNotFoundException("Subscription was not found")
             sub.plan_id = data.new_plan_id
+            sub.locked_price_amount = new_price_amount
+            sub.locked_stripe_price_id = new_price_id
+            sub.is_grandfathered = False
+            sub.pending_price_amount = None
+            sub.pending_stripe_price_id = None
+            sub.price_change_effective_at = None
             sub.cancel_at_period_end = bool(stripe_sub.get("cancel_at_period_end", False))
             raw_status = str(stripe_sub.get("status") or "").casefold()
             mapped = STRIPE_SUBSCRIPTION_STATUS_MAP.get(raw_status)

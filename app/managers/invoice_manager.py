@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -91,7 +92,7 @@ class InvoiceManager:
                 total_amount=total_amount,
                 security_deposit_amount=source.booking.security_deposit_amount,
             )
-        pdf_content = render_invoice_pdf(invoice_data)
+        pdf_content = await asyncio.to_thread(render_invoice_pdf, invoice_data)
         storage = self.storage or create_object_storage()
         await storage.save(
             key=storage_key,

@@ -2,10 +2,12 @@ import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Self
+from urllib.parse import urlparse
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.config import get_settings
 from app.models.booking_model import BookingStatus, PaymentStatus
 from app.models.payment_model import (
     PaymentTransactionStatus,
@@ -18,16 +20,39 @@ PLAN_CODE_PATTERN = re.compile(r"^[A-Z0-9_]{2,40}$")
 CURRENCY_PATTERN = re.compile(r"^[A-Z]{3}$")
 
 
+def _allowed_redirect_hosts() -> set[str]:
+    settings = get_settings()
+    candidates = [
+        *settings.cors_origins,
+        settings.stripe_success_url,
+        settings.stripe_cancel_url,
+        settings.stripe_portal_return_url,
+    ]
+    hosts: set[str] = set()
+    for url in candidates:
+        parsed = urlparse(url)
+        if parsed.netloc:
+            hosts.add(parsed.netloc.lower())
+    return hosts
+
+
 def _validate_redirect_url(value: str | None) -> str | None:
     if value is None:
         return None
     stripped = value.strip()
     if not stripped:
         return None
-    if not (stripped.startswith("http://") or stripped.startswith("https://")):
-        raise ValueError("Redirect URL must start with http:// or https://")
     if len(stripped) > 2048:
         raise ValueError("Redirect URL must be at most 2048 characters")
+    parsed = urlparse(stripped)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("Redirect URL must start with http:// or https://")
+    if parsed.username or parsed.password:
+        raise ValueError("Redirect URL must not contain credentials")
+    if get_settings().environment == "production" and parsed.scheme != "https":
+        raise ValueError("Production redirect URLs must use https://")
+    if parsed.netloc.lower() not in _allowed_redirect_hosts():
+        raise ValueError("Redirect URL host is not in the allowed origins list")
     return stripped
 
 
@@ -151,9 +176,12 @@ class SubscriptionPlanCreate(BaseModel):
 class SubscriptionPlanUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=120)
     description: str | None = Field(default=None, max_length=500)
+    price_amount: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
     discount_percent: Decimal | None = Field(default=None, ge=0, le=100)
     waive_security_deposit: bool | None = None
     is_active: bool | None = None
+    existing_subscribers_policy: Literal["GRANDFATHER", "MIGRATE_NEXT_CYCLE"] = "GRANDFATHER"
+    notify_existing_subscribers: bool = True
 
     @field_validator("name")
     @classmethod
@@ -167,9 +195,23 @@ class SubscriptionPlanUpdate(BaseModel):
 
     @model_validator(mode="after")
     def validate_non_empty(self) -> Self:
-        if not self.model_fields_set:
+        updatable_fields = {
+            "name",
+            "description",
+            "price_amount",
+            "discount_percent",
+            "waive_security_deposit",
+            "is_active",
+        }
+        if not (self.model_fields_set & updatable_fields):
             raise ValueError("At least one field must be updated")
-        for field in ("name", "discount_percent", "waive_security_deposit", "is_active"):
+        for field in (
+            "name",
+            "price_amount",
+            "discount_percent",
+            "waive_security_deposit",
+            "is_active",
+        ):
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"{field} cannot be null")
         return self
@@ -240,6 +282,12 @@ class CustomerSubscriptionResponse(BaseModel):
     status: SubscriptionStatus
     stripe_customer_id: str | None
     stripe_subscription_id: str | None
+    locked_price_amount: Decimal | None = None
+    locked_stripe_price_id: str | None = None
+    is_grandfathered: bool = False
+    pending_price_amount: Decimal | None = None
+    price_change_effective_at: datetime | None = None
+    price_change_notified_at: datetime | None = None
     current_period_start: datetime | None
     current_period_end: datetime | None
     cancel_at_period_end: bool

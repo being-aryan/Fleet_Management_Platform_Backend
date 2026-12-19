@@ -127,7 +127,12 @@ class CancellationRefundBreakdown:
 def _duration_rental_amount(vehicle: Vehicle, duration_hours: Decimal) -> tuple[str, int, Decimal]:
     billable_units = int(duration_hours)
     if billable_units <= 24:
-        return "hour", billable_units, money(vehicle.price_per_hour * billable_units)
+        hourly_rate = (
+            vehicle.price_per_hour
+            if vehicle.price_per_hour > 0
+            else money(vehicle.price_per_day / Decimal(24))
+        )
+        return "hour", billable_units, money(hourly_rate * billable_units)
     billable_days = int((duration_hours / Decimal(24)).to_integral_value(rounding=ROUND_CEILING))
     return "day", billable_days, money(vehicle.price_per_day * billable_days)
 

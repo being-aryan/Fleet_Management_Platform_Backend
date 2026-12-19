@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictException, ResourceNotFoundException
 from app.core.pii import hash_pii_identifier
+from app.core.vehicle_cache import invalidate_vehicle_search
+from app.models.booking_model import DriverAssignment, DriverAssignmentStatus, DriverTimeBlock
 from app.models.fleet_model import (
     Branch,
     Driver,
@@ -146,11 +148,13 @@ class FleetAssetManager:
             )
             for option in current.all():
                 await self.session.delete(option)
+            await self.session.flush()
             options = [
                 VehicleRentalOption(vehicle_id=vehicle_id, rental_mode=mode) for mode in modes
             ]
             self.session.add_all(options)
             await self.session.flush()
+        await invalidate_vehicle_search()
         return options
 
     async def update_document_status(
@@ -314,4 +318,24 @@ class DriverManager:
             )
             if driver is None:
                 raise ResourceNotFoundException("Driver was not found")
+            active_assignment = await self.session.scalar(
+                select(DriverAssignment.id)
+                .where(
+                    DriverAssignment.driver_id == driver_id,
+                    DriverAssignment.assignment_status == DriverAssignmentStatus.ASSIGNED,
+                )
+                .limit(1)
+            )
+            active_block = await self.session.scalar(
+                select(DriverTimeBlock.id)
+                .where(
+                    DriverTimeBlock.driver_id == driver_id,
+                    DriverTimeBlock.is_active.is_(True),
+                )
+                .limit(1)
+            )
+            if active_assignment is not None or active_block is not None:
+                raise ConflictException(
+                    "Driver cannot be deactivated while assigned to an active booking"
+                )
             driver.is_active = False

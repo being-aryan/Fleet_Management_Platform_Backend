@@ -194,6 +194,17 @@ class OtpManager:
             set_audit_actor(self.session, user_id)
             if purpose == OtpPurpose.EMAIL_VERIFICATION and user.is_email_verified:
                 return
+            now = datetime.now(UTC)
+            await self.session.execute(
+                update(OtpVerification)
+                .where(
+                    OtpVerification.user_id == user_id,
+                    OtpVerification.purpose == purpose,
+                    OtpVerification.verified_at.is_(None),
+                    OtpVerification.expires_at > now,
+                )
+                .values(expires_at=now)
+            )
             verification = OtpVerification(
                 user_id=user_id,
                 channel=OtpChannel.EMAIL,
@@ -201,7 +212,7 @@ class OtpManager:
                 purpose=purpose,
                 otp_hash=self._hash(code, email, purpose),
                 attempts=0,
-                expires_at=datetime.now(UTC) + timedelta(minutes=self.settings.otp_ttl_minutes),
+                expires_at=now + timedelta(minutes=self.settings.otp_ttl_minutes),
             )
             self.session.add(verification)
         try:
@@ -230,7 +241,9 @@ class OtpManager:
 
     @staticmethod
     def _render_login_2fa_html(*, code: str, expires_in_minutes: int) -> str:
-        template_path = Path("app/templates/emails/login_2fa.html")
+        template_path = (
+            Path(__file__).resolve().parents[1] / "templates" / "emails" / "login_2fa.html"
+        )
         if template_path.is_file():
             raw = template_path.read_text(encoding="utf-8")
             return raw.replace("{{ code }}", escape(code)).replace(
@@ -251,6 +264,10 @@ class OtpManager:
             .with_for_update()
         )
         if user is None:
+            raise AuthenticationException("Invalid or expired verification code")
+        if purpose == OtpPurpose.PASSWORD_RESET and (
+            not user.is_active or user.is_blocked or not user.is_email_verified
+        ):
             raise AuthenticationException("Invalid or expired verification code")
         if purpose == OtpPurpose.EMAIL_VERIFICATION and user.is_email_verified:
             raise AuthenticationException("Email is already verified")

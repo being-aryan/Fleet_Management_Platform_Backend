@@ -12,7 +12,7 @@ from app.core.exceptions import (
     ResourceNotFoundException,
 )
 from app.core.vehicle_cache import invalidate_vehicle_search
-from app.models.booking_model import VehicleBlockType, VehicleTimeBlock
+from app.models.booking_model import Booking, BookingStatus, VehicleBlockType, VehicleTimeBlock
 from app.models.fleet_model import (
     Branch,
     RentalMode,
@@ -171,6 +171,40 @@ class VehicleManager:
                 category_id = values.get("category_id", vehicle.category_id)
                 if "branch_id" in values or "category_id" in values:
                     await self._require_active_parents(branch_id, category_id)
+                if values.get("operational_status") == VehicleOperationalStatus.INACTIVE:
+                    active_block = await self.session.scalar(
+                        select(VehicleTimeBlock.id)
+                        .where(
+                            VehicleTimeBlock.vehicle_id == vehicle_id,
+                            VehicleTimeBlock.is_active.is_(True),
+                        )
+                        .limit(1)
+                    )
+                    if active_block is not None:
+                        raise ConflictException(
+                            "Vehicle cannot be set INACTIVE while it has active bookings "
+                            "or maintenance"
+                        )
+                if "branch_id" in values and values["branch_id"] != vehicle.branch_id:
+                    open_booking = await self.session.scalar(
+                        select(Booking.id)
+                        .where(
+                            Booking.vehicle_id == vehicle_id,
+                            Booking.booking_status.in_(
+                                [
+                                    BookingStatus.PENDING,
+                                    BookingStatus.CONFIRMED,
+                                    BookingStatus.READY_FOR_PICKUP,
+                                    BookingStatus.ACTIVE,
+                                ]
+                            ),
+                        )
+                        .limit(1)
+                    )
+                    if open_booking is not None:
+                        raise ConflictException(
+                            "Vehicle branch cannot be changed while open bookings exist"
+                        )
                 for field, value in values.items():
                     setattr(vehicle, field, value)
                 await self.session.flush()

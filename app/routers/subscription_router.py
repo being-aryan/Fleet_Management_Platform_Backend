@@ -7,8 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.authorization import (
     AuthenticatedPrincipal,
     get_current_principal,
+    get_optional_principal,
     require_any_permission,
 )
+from app.core.exceptions import AuthenticationException
 from app.database.session import get_db
 from app.managers.subscription_manager import SubscriptionManager
 from app.models.payment_model import SubscriptionStatus
@@ -31,14 +33,20 @@ from app.schemas.payment_schema import (
 router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
 CurrentPrincipal = Annotated[AuthenticatedPrincipal, Depends(get_current_principal)]
+OptionalPrincipal = Annotated[AuthenticatedPrincipal | None, Depends(get_optional_principal)]
 
 
 @router.get("/plans", response_model=list[SubscriptionPlanResponse])
 async def list_subscription_plans(
     session: DatabaseSession,
+    principal: OptionalPrincipal,
     active_only: bool = True,
     search: Annotated[str | None, Query(max_length=120)] = None,
 ) -> list[SubscriptionPlanResponse]:
+    if not active_only:
+        if principal is None:
+            raise AuthenticationException("Authentication is required to view inactive plans")
+        require_any_permission(principal, "subscriptions:manage", "payments:manage")
     plans = await SubscriptionManager(session).list_plans(active_only=active_only, search=search)
     return [SubscriptionPlanResponse.model_validate(plan) for plan in plans]
 

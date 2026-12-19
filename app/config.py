@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     upload_max_bytes: int = Field(default=10_485_760, ge=1024, le=52_428_800)
     upload_rate_limit_max_requests: int = Field(default=20, ge=1, le=1000)
     upload_rate_limit_window_seconds: int = Field(default=60, ge=10, le=3600)
+    json_body_max_bytes: int = Field(default=1_048_576, ge=65_536, le=10_485_760)
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
     trusted_proxy_networks: Annotated[list[str], NoDecode] = Field(default_factory=list)
     pii_hash_secret: str = "local-only-pii-hash-secret-change-me"
@@ -75,6 +76,30 @@ class Settings(BaseSettings):
     stripe_portal_return_url: str = "http://localhost:3000/subscriptions"
     stripe_webhook_tolerance_seconds: int = Field(default=300, ge=30, le=3600)
     stripe_api_base_url: str = "https://api.stripe.com/v1"
+    ai_provider: Literal["none", "openai", "gemini", "groq"] = "none"
+    ai_api_key: str | None = None
+    ai_model: str | None = None
+    ai_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
+    ai_rate_limit_max_requests: int = Field(default=30, ge=1, le=500)
+    ai_rate_limit_window_seconds: int = Field(default=60, ge=10, le=3600)
+
+    @field_validator("environment", mode="before")
+    @classmethod
+    def normalize_environment(cls, value: object) -> object:
+        if isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized in {"prod", "live", "production"}:
+                return "production"
+            if normalized in {"local", "staging"}:
+                return normalized
+        return value
+
+    @field_validator("ai_provider", mode="before")
+    @classmethod
+    def normalize_ai_provider(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().casefold() or "none"
+        return value
 
     @field_validator("cors_origins", "trusted_proxy_networks", "admin_2fa_roles", mode="before")
     @classmethod
@@ -174,10 +199,14 @@ class Settings(BaseSettings):
             )
         ):
             raise ValueError("Gmail OAuth settings are required in production")
-        if "*" in self.cors_origins or any(
-            not origin.startswith("https://") for origin in self.cors_origins
+        if (
+            not self.cors_origins
+            or "*" in self.cors_origins
+            or any(not origin.startswith("https://") for origin in self.cors_origins)
         ):
             raise ValueError("Production CORS origins must use explicit HTTPS origins")
+        if not (self.stripe_webhook_secret or "").strip():
+            raise ValueError("STRIPE_WEBHOOK_SECRET is required in production")
         if not self.redis_url.startswith("rediss://"):
             raise ValueError("Production REDIS_URL must use TLS")
         from sqlalchemy.engine import make_url

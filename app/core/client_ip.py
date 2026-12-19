@@ -34,4 +34,13 @@ def resolve_client_ip(remote_address: str | None, forwarded_for: str | None) -> 
 def get_client_ip(request: Request) -> str:
     if request.client is None:
         return "unknown"
-    return resolve_client_ip(request.client.host, request.headers.get("x-forwarded-for"))
+    getlist = getattr(request.headers, "getlist", None)
+    if callable(getlist):
+        forwarded_values = [str(val) for val in getlist("x-forwarded-for")]
+    else:
+        raw_header = request.headers.get("x-forwarded-for") or request.headers.get(
+            "X-Forwarded-For"
+        )
+        forwarded_values = [str(raw_header)] if raw_header else []
+    forwarded_for = ", ".join(forwarded_values) if forwarded_values else None
+    return resolve_client_ip(request.client.host, forwarded_for)

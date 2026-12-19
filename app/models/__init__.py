@@ -1,4 +1,5 @@
 from app.database.base import Base
+from app.models.assistant_model import AssistantMessage, AssistantSender, AssistantSession
 from app.models.audit_model import AuditLog
 from app.models.booking_model import (
     Booking,
@@ -56,9 +57,21 @@ from app.models.payment_model import (
     SubscriptionStatus,
 )
 from app.models.review_model import Review
+from app.models.support_model import (
+    FaqItem,
+    StaticContent,
+    SupportTicket,
+    SupportTicketMessage,
+    TicketCategory,
+    TicketPriority,
+    TicketStatus,
+)
 
 __all__ = [
     "Base",
+    "AssistantMessage",
+    "AssistantSender",
+    "AssistantSession",
     "AuditLog",
     "Booking",
     "BookingAddon",
@@ -79,6 +92,13 @@ __all__ = [
     "PaymentTransactionStatus",
     "PaymentType",
     "Review",
+    "StaticContent",
+    "SupportTicket",
+    "SupportTicketMessage",
+    "TicketCategory",
+    "TicketPriority",
+    "TicketStatus",
+    "FaqItem",
     "StripeWebhookEvent",
     "SubscriptionInterval",
     "SubscriptionPlan",

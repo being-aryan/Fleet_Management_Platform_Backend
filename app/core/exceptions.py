@@ -1,9 +1,12 @@
 from typing import Any
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import ORJSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+logger = structlog.get_logger(__name__)
 
 
 class ApplicationException(Exception):
@@ -90,7 +93,14 @@ async def http_exception_handler(request: Request, exc: Exception) -> ORJSONResp
     return _error_response(request, exc.status_code, "http_error", message)
 
 
+async def unhandled_exception_handler(request: Request, exc: Exception) -> ORJSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    logger.exception("unhandled_server_error", request_id=request_id, exc_info=exc)
+    return _error_response(request, 500, "internal_error", "Something went wrong")
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ApplicationException, application_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+    app.add_exception_handler(Exception, unhandled_exception_handler)

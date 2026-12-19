@@ -4,7 +4,12 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.authorization import require_permission
+from app.core.authorization import (
+    AuthenticatedPrincipal,
+    get_current_principal,
+    require_any_permission,
+    require_permission,
+)
 from app.database.session import get_db
 from app.managers.fleet_asset_manager import DriverManager
 from app.schemas.fleet_asset_schema import (
@@ -18,19 +23,21 @@ from app.schemas.fleet_asset_schema import (
 
 router = APIRouter(prefix="/drivers", tags=["drivers"])
 DatabaseSession = Annotated[AsyncSession, Depends(get_db)]
+CurrentPrincipal = Annotated[AuthenticatedPrincipal, Depends(get_current_principal)]
 CanManageDrivers = Depends(require_permission("drivers:manage"))
-CanReadDrivers = Depends(require_permission("drivers:read"))
 
 
-@router.get("", response_model=DriverPage, dependencies=[CanReadDrivers])
+@router.get("", response_model=DriverPage)
 async def list_drivers(
     session: DatabaseSession,
+    principal: CurrentPrincipal,
     search: Annotated[str | None, Query(max_length=120)] = None,
     branch_id: UUID | None = None,
     verification_status: DriverVerificationStatus | None = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> DriverPage:
+    require_any_permission(principal, "drivers:read", "drivers:manage")
     drivers, total = await DriverManager(session).list_drivers(
         page=page,
         page_size=page_size,
@@ -46,8 +53,13 @@ async def list_drivers(
     )
 
 
-@router.get("/{driver_id}", response_model=DriverResponse, dependencies=[CanReadDrivers])
-async def get_driver(driver_id: UUID, session: DatabaseSession) -> DriverResponse:
+@router.get("/{driver_id}", response_model=DriverResponse)
+async def get_driver(
+    driver_id: UUID,
+    session: DatabaseSession,
+    principal: CurrentPrincipal,
+) -> DriverResponse:
+    require_any_permission(principal, "drivers:read", "drivers:manage")
     driver = await DriverManager(session).get(driver_id)
     return DriverResponse.model_validate(driver)
 

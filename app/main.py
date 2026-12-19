@@ -15,13 +15,16 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.database.redis import close_redis, redis_client
 from app.database.session import SessionFactory, engine
+from app.middleware.body_limit import BodySizeLimitMiddleware
 from app.middleware.request_id import RequestIDMiddleware
 from app.middleware.security_headers import SecurityHeadersMiddleware
 from app.routers.admin_rbac_router import router as admin_rbac_router
+from app.routers.assistant_router import router as assistant_router
 from app.routers.audit_router import router as audit_router
 from app.routers.auth_router import router as auth_router
 from app.routers.booking_router import router as booking_router
 from app.routers.branch_router import router as branch_router
+from app.routers.content_router import router as content_router
 from app.routers.dashboard_router import router as dashboard_router
 from app.routers.driver_router import router as driver_router
 from app.routers.inspection_router import router as inspection_router
@@ -32,6 +35,7 @@ from app.routers.payment_method_router import router as payment_method_router
 from app.routers.payment_router import router as payment_router
 from app.routers.review_router import router as review_router
 from app.routers.subscription_router import router as subscription_router
+from app.routers.support_router import router as support_router
 from app.routers.user_admin_router import router as user_admin_router
 from app.routers.vehicle_router import router as vehicle_router
 from app.routers.webhook_router import router as webhook_router
@@ -62,6 +66,7 @@ app = FastAPI(
     redoc_url="/redoc" if settings.environment == "local" else None,
     openapi_url="/openapi.json" if settings.environment == "local" else None,
 )
+app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(
@@ -91,6 +96,9 @@ app.include_router(websocket_router, prefix=settings.api_v1_prefix)
 app.include_router(vehicle_router, prefix=settings.api_v1_prefix)
 app.include_router(user_admin_router, prefix=settings.api_v1_prefix)
 app.include_router(admin_rbac_router, prefix=settings.api_v1_prefix)
+app.include_router(support_router, prefix=settings.api_v1_prefix)
+app.include_router(content_router, prefix=settings.api_v1_prefix)
+app.include_router(assistant_router, prefix=settings.api_v1_prefix)
 
 
 @app.get("/health/live", tags=["health"], summary="Check process liveness")

@@ -3,7 +3,10 @@ import zlib
 
 from app.core.exceptions import ApplicationException
 
-PDF_ACTIVE_CONTENT_PATTERN = re.compile(rb"/(?:JavaScript|JS|Launch)\b")
+PDF_ACTIVE_CONTENT_PATTERN = re.compile(
+    rb"/(?:JavaScript|JS|Launch|OpenAction|AA|RichMedia|EmbeddedFile|SubmitForm)\b"
+)
+_PDF_HEX_ESCAPE = re.compile(rb"#([0-9a-fA-F]{2})")
 
 
 class InvalidFileException(ApplicationException):
@@ -22,7 +25,10 @@ def sanitize_image(content: bytes, *, content_type: str) -> tuple[bytes, str]:
 def validate_pdf(content: bytes, *, content_type: str) -> None:
     if content_type != "application/pdf" or not content.startswith(b"%PDF-"):
         raise InvalidFileException("Only PDF documents are accepted")
-    if PDF_ACTIVE_CONTENT_PATTERN.search(content):
+    normalized = _PDF_HEX_ESCAPE.sub(
+        lambda match: bytes.fromhex(match.group(1).decode("ascii")), content
+    )
+    if PDF_ACTIVE_CONTENT_PATTERN.search(normalized):
         raise InvalidFileException("PDF documents with embedded scripts or actions are rejected")
 
 
@@ -42,7 +48,10 @@ def _strip_jpeg_metadata(content: bytes) -> bytes:
         marker = content[position]
         position += 1
         if marker == 0xDA:
-            output.extend(content[marker_start:])
+            eoi_pos = content.find(b"\xff\xd9", marker_start + 2)
+            if eoi_pos == -1:
+                raise InvalidFileException("JPEG image is missing end-of-image marker")
+            output.extend(content[marker_start : eoi_pos + 2])
             found_image_data = True
             break
         if marker in {0xD8, 0xD9, 0x01, *range(0xD0, 0xD8)}:
@@ -65,7 +74,7 @@ def _strip_jpeg_metadata(content: bytes) -> bytes:
             if width < 1 or height < 1 or width * height > 25_000_000:
                 raise InvalidFileException("JPEG image dimensions exceed the allowed limit")
             found_frame = True
-        if marker not in {0xE1, 0xED}:
+        if marker not in {0xFE, *range(0xE1, 0xF0)}:
             output.extend(content[marker_start:segment_end])
         position = segment_end
     if not found_image_data or not found_frame or len(output) < 4:

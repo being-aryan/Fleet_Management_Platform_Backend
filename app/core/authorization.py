@@ -21,6 +21,7 @@ from app.database.session import get_db
 from app.models.identity_model import Permission, Role, RolePermission, User, UserRole
 
 bearer_scheme = HTTPBearer()
+optional_bearer_scheme = HTTPBearer(auto_error=False)
 
 
 @dataclass(frozen=True)
@@ -30,11 +31,8 @@ class AuthenticatedPrincipal:
     roles: frozenset[str] = frozenset()
 
 
-async def get_current_principal(
-    credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer_scheme)],
-    session: Annotated[AsyncSession, Depends(get_db)],
-) -> AuthenticatedPrincipal:
-    claims = decode_token(credentials.credentials, expected_type="access")
+async def _resolve_principal(token: str, session: AsyncSession) -> AuthenticatedPrincipal:
+    claims = decode_token(token, expected_type="access")
     redis = cast(RedisStore, redis_client)
     if await is_token_revoked(redis, token_id=claims.jti):
         raise AuthenticationException("Access token has been revoked")
@@ -85,6 +83,22 @@ async def get_current_principal(
         user_id = user.id
     set_audit_actor(session, user_id)
     return AuthenticatedPrincipal(user_id=user_id, permissions=permissions, roles=roles)
+
+
+async def get_current_principal(
+    credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer_scheme)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> AuthenticatedPrincipal:
+    return await _resolve_principal(credentials.credentials, session)
+
+
+async def get_optional_principal(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(optional_bearer_scheme)],
+    session: Annotated[AsyncSession, Depends(get_db)],
+) -> AuthenticatedPrincipal | None:
+    if credentials is None:
+        return None
+    return await _resolve_principal(credentials.credentials, session)
 
 
 def require_permission(

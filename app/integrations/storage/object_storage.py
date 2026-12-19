@@ -25,7 +25,10 @@ class LocalObjectStorage:
         self.root = Path(root).resolve()
 
     async def save(self, *, key: str, content: bytes, content_type: str) -> None:
-        await asyncio.to_thread(self._save_sync, key, content)
+        try:
+            await asyncio.to_thread(self._save_sync, key, content)
+        except OSError as error:
+            raise ExternalServiceException("Stored file could not be written") from error
 
     async def read(self, *, key: str) -> bytes:
         try:
