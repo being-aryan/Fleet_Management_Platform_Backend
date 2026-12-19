@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -60,7 +60,6 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title=settings.app_name,
     debug=settings.debug,
-    default_response_class=ORJSONResponse,
     lifespan=lifespan,
     docs_url="/docs" if settings.environment == "local" else None,
     redoc_url="/redoc" if settings.environment == "local" else None,
@@ -107,12 +106,12 @@ async def live() -> dict[str, str]:
 
 
 @app.get("/health/ready", tags=["health"], summary="Check service dependencies")
-async def ready() -> ORJSONResponse:
+async def ready() -> JSONResponse:
     try:
         async with SessionFactory() as session:
             await session.execute(text("SELECT 1"))
     except SQLAlchemyError:
-        return ORJSONResponse(
+        return JSONResponse(
             status_code=503,
             content={
                 "status": "not_ready",
@@ -122,13 +121,13 @@ async def ready() -> ORJSONResponse:
     try:
         await redis_client.ping()
     except RedisError:
-        return ORJSONResponse(
+        return JSONResponse(
             status_code=503,
             content={
                 "status": "not_ready",
                 "dependencies": {"postgres": "ok", "redis": "unavailable"},
             },
         )
-    return ORJSONResponse(
+    return JSONResponse(
         content={"status": "ready", "dependencies": {"postgres": "ok", "redis": "ok"}}
     )

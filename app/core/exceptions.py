@@ -2,8 +2,9 @@ from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 logger = structlog.get_logger(__name__)
@@ -61,22 +62,22 @@ class PayloadTooLargeException(ApplicationException):
 
 def _error_response(
     request: Request, status: int, code: str, message: str, details: Any = None
-) -> ORJSONResponse:
+) -> JSONResponse:
     request_id = getattr(request.state, "request_id", None)
     body: dict[str, Any] = {
         "error": {"code": code, "message": message, "details": details},
         "request_id": request_id,
     }
-    return ORJSONResponse(status_code=status, content=body)
+    return JSONResponse(status_code=status, content=jsonable_encoder(body))
 
 
-async def application_exception_handler(request: Request, exc: Exception) -> ORJSONResponse:
+async def application_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, ApplicationException):
         raise TypeError("Unexpected exception handler input")
     return _error_response(request, exc.status_code, exc.code, exc.message, exc.details)
 
 
-async def validation_exception_handler(request: Request, exc: Exception) -> ORJSONResponse:
+async def validation_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestValidationError):
         raise TypeError("Unexpected exception handler input")
     errors = [
@@ -86,14 +87,14 @@ async def validation_exception_handler(request: Request, exc: Exception) -> ORJS
     return _error_response(request, 422, "validation_error", "Request validation failed", errors)
 
 
-async def http_exception_handler(request: Request, exc: Exception) -> ORJSONResponse:
+async def http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, StarletteHTTPException):
         raise TypeError("Unexpected exception handler input")
     message = str(exc.detail) if isinstance(exc.detail, str) else "Request failed"
     return _error_response(request, exc.status_code, "http_error", message)
 
 
-async def unhandled_exception_handler(request: Request, exc: Exception) -> ORJSONResponse:
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     request_id = getattr(request.state, "request_id", None)
     logger.exception("unhandled_server_error", request_id=request_id, exc_info=exc)
     return _error_response(request, 500, "internal_error", "Something went wrong")

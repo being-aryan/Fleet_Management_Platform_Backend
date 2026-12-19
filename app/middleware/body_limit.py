@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.config import get_settings
@@ -40,7 +40,7 @@ class BodySizeLimitMiddleware:
                 content_length = 0
             if content_length > limit:
                 request_id = scope.get("state", {}).get("request_id")
-                response = ORJSONResponse(
+                response = JSONResponse(
                     status_code=413,
                     content={
                         "error": {
