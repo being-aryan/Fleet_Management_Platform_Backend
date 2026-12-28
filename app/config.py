@@ -82,6 +82,8 @@ class Settings(BaseSettings):
     ai_timeout_seconds: float = Field(default=8.0, gt=0, le=60)
     ai_rate_limit_max_requests: int = Field(default=30, ge=1, le=500)
     ai_rate_limit_window_seconds: int = Field(default=60, ge=10, le=3600)
+    ssl_certfile: str | None = None
+    ssl_keyfile: str | None = None
 
     @field_validator("environment", mode="before")
     @classmethod
@@ -152,6 +154,16 @@ class Settings(BaseSettings):
         for network in value:
             ipaddress.ip_network(network, strict=False)
         return value
+
+    @model_validator(mode="after")
+    def validate_ssl_pair(self) -> "Settings":
+        cert = (self.ssl_certfile or "").strip() or None
+        key = (self.ssl_keyfile or "").strip() or None
+        if bool(cert) != bool(key):
+            raise ValueError("Both SSL_CERTFILE and SSL_KEYFILE must be configured together")
+        self.ssl_certfile = cert
+        self.ssl_keyfile = key
+        return self
 
     @model_validator(mode="after")
     def validate_production_settings(self) -> "Settings":
