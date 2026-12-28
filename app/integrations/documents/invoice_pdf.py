@@ -1,15 +1,14 @@
+import textwrap
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from io import BytesIO
-from xml.sax.saxutils import escape
 
-from reportlab.lib import colors
-from reportlab.lib.enums import TA_RIGHT
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+_PAGE_WIDTH = 595.28
+_PAGE_HEIGHT = 841.89
+_MARGIN = 51.0
+_NAVY_RGB = (0.129, 0.275, 0.435)  # #21466f
+_BORDER_RGB = (0.718, 0.773, 0.839)  # #b7c5d6
+_DARK_RGB = (0.1, 0.1, 0.1)
 
 
 @dataclass(frozen=True)
@@ -47,99 +46,214 @@ def _date(value: datetime) -> str:
     return value.strftime("%d %b %Y, %H:%M %Z")
 
 
+def _pdf_escape(text: str) -> str:
+    cleaned = " ".join(text.split())
+    safe_latin = cleaned.encode("latin-1", "replace").decode("latin-1")
+    return safe_latin.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+class _PdfCanvas:
+    """Minimal dependency-free A4 PDF 1.4 canvas using standard Type 1 Helvetica fonts."""
+
+    def __init__(self) -> None:
+        self._ops: list[str] = []
+
+    def draw_text(
+        self,
+        x: float,
+        y: float,
+        text: str,
+        *,
+        font: str = "F1",
+        size: float = 10.0,
+        rgb: tuple[float, float, float] = _DARK_RGB,
+    ) -> None:
+        r, g, b = rgb
+        self._ops.append(
+            f"BT /{font} {size:.2f} Tf {r:.3f} {g:.3f} {b:.3f} rg "
+            f"1 0 0 1 {x:.2f} {y:.2f} Tm ({_pdf_escape(text)}) Tj ET"
+        )
+
+    def draw_right_text(
+        self,
+        right_x: float,
+        y: float,
+        text: str,
+        *,
+        font: str = "F1",
+        size: float = 10.0,
+        rgb: tuple[float, float, float] = _DARK_RGB,
+    ) -> None:
+        # Approximate average glyph advance in Helvetica to keep amounts right-aligned cleanly.
+        approx_width = len(text) * size * 0.50
+        self.draw_text(max(_MARGIN, right_x - approx_width), y, text, font=font, size=size, rgb=rgb)
+
+    def fill_rect(
+        self,
+        x: float,
+        y: float,
+        width: float,
+        height: float,
+        *,
+        rgb: tuple[float, float, float],
+    ) -> None:
+        r, g, b = rgb
+        self._ops.append(
+            f"q {r:.3f} {g:.3f} {b:.3f} rg {x:.2f} {y:.2f} {width:.2f} {height:.2f} re f Q"
+        )
+
+    def stroke_rect(
+        self,
+        x: float,
+        y: float,
+        width: float,
+        height: float,
+        *,
+        rgb: tuple[float, float, float] = _BORDER_RGB,
+        line_width: float = 0.5,
+    ) -> None:
+        r, g, b = rgb
+        self._ops.append(
+            f"q {line_width:.2f} w {r:.3f} {g:.3f} {b:.3f} RG "
+            f"{x:.2f} {y:.2f} {width:.2f} {height:.2f} re S Q"
+        )
+
+    def build_pdf(self, *, title: str, author: str) -> bytes:
+        stream_bytes = "\n".join(self._ops).encode("latin-1", "replace")
+        objects: list[bytes] = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            (
+                f"3 0 obj\n<< /Type /Page /Parent 2 0 R "
+                f"/MediaBox [0 0 {_PAGE_WIDTH:.2f} {_PAGE_HEIGHT:.2f}] "
+                f"/Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> "
+                f"/Contents 6 0 R >>\nendobj\n"
+            ).encode("ascii"),
+            b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n",
+            (
+                f"6 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+                + stream_bytes
+                + b"\nendstream\nendobj\n"
+            ),
+            (
+                f"7 0 obj\n<< /Title ({_pdf_escape(title)}) "
+                f"/Author ({_pdf_escape(author)}) >>\nendobj\n"
+            ).encode("latin-1", "replace"),
+        ]
+
+        out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets: list[int] = [0]
+        for obj in objects:
+            offsets.append(len(out))
+            out.extend(obj)
+
+        xref_offset = len(out)
+        out.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+        out.extend(b"0000000000 65535 f \n")
+        for offset in offsets[1:]:
+            out.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+        out.extend(
+            (
+                f"trailer\n<< /Size {len(offsets)} /Root 1 0 R /Info 7 0 R >>\n"
+                f"startxref\n{xref_offset}\n%%EOF\n"
+            ).encode("ascii")
+        )
+        return bytes(out)
+
+
 def render_invoice_pdf(data: InvoicePdfData) -> bytes:
-    buffer = BytesIO()
-    document = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        rightMargin=18 * mm,
-        leftMargin=18 * mm,
-        topMargin=18 * mm,
-        bottomMargin=18 * mm,
+    """Render an invoice PDF document without external C imaging dependencies."""
+    canvas = _PdfCanvas()
+    content_width = _PAGE_WIDTH - (2 * _MARGIN)
+    y = _PAGE_HEIGHT - _MARGIN - 12.0
+
+    canvas.draw_text(_MARGIN, y, "VEHICLE RENTAL", font="F2", size=14.0, rgb=_DARK_RGB)
+    canvas.draw_right_text(_PAGE_WIDTH - _MARGIN, y, "INVOICE", font="F2", size=18.0, rgb=_NAVY_RGB)
+    y -= 28.0
+
+    for label in (
+        f"Invoice number: {data.invoice_number}",
+        f"Issued: {_date(data.issued_at)}",
+    ):
+        canvas.draw_text(_MARGIN, y, label, size=10.0)
+        y -= 15.0
+
+    y -= 10.0
+    canvas.draw_text(_MARGIN, y, "Bill to", font="F2", size=11.0)
+    y -= 15.0
+    for line in (data.customer_name, data.customer_email):
+        canvas.draw_text(_MARGIN, y, line, size=10.0)
+        y -= 14.0
+
+    y -= 10.0
+    canvas.draw_text(_MARGIN, y, "Rental details", font="F2", size=11.0)
+    y -= 15.0
+    detail_lines = (
+        f"Booking: {data.booking_reference}",
+        f"Vehicle: {data.vehicle_description}",
+        f"Rental type: {data.rental_type.replace('_', ' ').title()}",
+        f"Start: {_date(data.start_datetime)}",
+        f"End: {_date(data.end_datetime)}",
+        f"Pickup branch: {data.pickup_branch}",
+        f"Drop-off branch: {data.dropoff_branch}",
+    )
+    for detail in detail_lines:
+        for wrapped in textwrap.wrap(detail, width=88) or [detail]:
+            canvas.draw_text(_MARGIN, y, wrapped, size=10.0)
+            y -= 14.0
+
+    y -= 16.0
+    desc_col_width = content_width * 0.70
+    amt_col_width = content_width * 0.30
+    row_height = 22.0
+
+    # Table header
+    canvas.fill_rect(_MARGIN, y - row_height, content_width, row_height, rgb=_NAVY_RGB)
+    canvas.stroke_rect(_MARGIN, y - row_height, desc_col_width, row_height)
+    canvas.stroke_rect(_MARGIN + desc_col_width, y - row_height, amt_col_width, row_height)
+    canvas.draw_text(
+        _MARGIN + 8.0, y - 15.0, "Description", font="F2", size=10.0, rgb=(1.0, 1.0, 1.0)
+    )
+    canvas.draw_right_text(
+        _PAGE_WIDTH - _MARGIN - 8.0,
+        y - 15.0,
+        "Amount",
+        font="F2",
+        size=10.0,
+        rgb=(1.0, 1.0, 1.0),
+    )
+    y -= row_height
+
+    table_rows: list[tuple[str, str, bool]] = [
+        (line.description, _money(data.currency, line.amount), False) for line in data.lines
+    ]
+    table_rows.extend(
+        [
+            ("Subtotal", _money(data.currency, data.subtotal), False),
+            ("Tax", _money(data.currency, data.tax_amount), False),
+            ("Invoice total", _money(data.currency, data.total_amount), True),
+            (
+                "Refundable security deposit (excluded from invoice total)",
+                _money(data.currency, data.security_deposit_amount),
+                False,
+            ),
+        ]
+    )
+
+    for desc, amount_str, is_bold in table_rows:
+        if y - row_height < _MARGIN:
+            break
+        font = "F2" if is_bold else "F1"
+        canvas.stroke_rect(_MARGIN, y - row_height, desc_col_width, row_height)
+        canvas.stroke_rect(_MARGIN + desc_col_width, y - row_height, amt_col_width, row_height)
+        canvas.draw_text(_MARGIN + 8.0, y - 15.0, desc[:82], font=font, size=9.5)
+        canvas.draw_right_text(
+            _PAGE_WIDTH - _MARGIN - 8.0, y - 15.0, amount_str, font=font, size=9.5
+        )
+        y -= row_height
+
+    return canvas.build_pdf(
         title=f"Invoice {data.invoice_number}",
         author="Vehicle Rental Platform",
     )
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "InvoiceTitle",
-        parent=styles["Title"],
-        alignment=TA_RIGHT,
-        textColor=colors.HexColor("#21466f"),
-    )
-    label_style = ParagraphStyle("InvoiceLabel", parent=styles["BodyText"], leading=14)
-    elements = [
-        Table(
-            [[Paragraph("VEHICLE RENTAL", styles["Heading2"]), Paragraph("INVOICE", title_style)]],
-            colWidths=[90 * mm, 90 * mm],
-            style=TableStyle(
-                [
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
-                ]
-            ),
-        ),
-        Paragraph(f"Invoice number: {escape(data.invoice_number)}", label_style),
-        Paragraph(f"Issued: {_date(data.issued_at)}", label_style),
-        Spacer(1, 8 * mm),
-        Paragraph("Bill to", styles["Heading3"]),
-        Paragraph(escape(data.customer_name), label_style),
-        Paragraph(escape(data.customer_email), label_style),
-        Spacer(1, 5 * mm),
-        Paragraph("Rental details", styles["Heading3"]),
-        Paragraph(f"Booking: {escape(data.booking_reference)}", label_style),
-        Paragraph(f"Vehicle: {escape(data.vehicle_description)}", label_style),
-        Paragraph(
-            f"Rental type: {escape(data.rental_type.replace('_', ' ').title())}", label_style
-        ),
-        Paragraph(f"Start: {_date(data.start_datetime)}", label_style),
-        Paragraph(f"End: {_date(data.end_datetime)}", label_style),
-        Paragraph(f"Pickup branch: {escape(data.pickup_branch)}", label_style),
-        Paragraph(f"Drop-off branch: {escape(data.dropoff_branch)}", label_style),
-        Spacer(1, 8 * mm),
-    ]
-    rows: list[list[object]] = [["Description", "Amount"]]
-    amount_style = ParagraphStyle("InvoiceAmount", parent=styles["BodyText"], alignment=TA_RIGHT)
-    for line in data.lines:
-        rows.append(
-            [
-                Paragraph(escape(line.description), label_style),
-                Paragraph(escape(_money(data.currency, line.amount)), amount_style),
-            ]
-        )
-    rows.extend(
-        [
-            ["Subtotal", Paragraph(escape(_money(data.currency, data.subtotal)), amount_style)],
-            ["Tax", Paragraph(escape(_money(data.currency, data.tax_amount)), amount_style)],
-            [
-                "Invoice total",
-                Paragraph(escape(_money(data.currency, data.total_amount)), amount_style),
-            ],
-            [
-                "Refundable security deposit (excluded from invoice total)",
-                Paragraph(
-                    escape(_money(data.currency, data.security_deposit_amount)), amount_style
-                ),
-            ],
-        ]
-    )
-    table = Table(rows, colWidths=[125 * mm, 55 * mm], repeatRows=1, hAlign="LEFT")
-    table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#21466f")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#b7c5d6")),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 7),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-                ("TOPPADDING", (0, 0), (-1, -1), 7),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
-                ("FONTNAME", (0, -2), (-1, -2), "Helvetica-Bold"),
-            ]
-        )
-    )
-    elements.append(table)
-    document.build(elements)
-    return buffer.getvalue()
